@@ -5,3 +5,4 @@ lark-oapi==1.4.12
 apscheduler==3.11.0
 pydantic==2.10.6
 pydantic-settings==2.7.1
+pypinyin==0.53.0

@@ -182,7 +182,7 @@ def build_search_results_card(
             )
         if expanded_queries:
             reason_lines.append(f"• 已自动扩词补搜：`{'` / `'.join(expanded_queries)}`")
-        reason_lines.append("• 建议：点 **🧲 磁力下载** 用 NAS 内置 qBittorrent 离线直下（不惧网盘和谐），或点 **深度重搜** 继续向后翻池，也可以直接把夸克/磁力链接发给我。")
+        reason_lines.append("• 建议：点 **🧲 磁力下载** 用 NAS 迅雷 / qBittorrent 离线直下（不惧网盘和谐），或点 **深度重搜** 继续向后翻池，也可以直接把夸克/磁力链接发给我。")
 
         elements.append(md_block("\n".join(reason_lines)))
         elements.append(
@@ -213,13 +213,19 @@ def build_search_results_card(
     pick_buttons: list[dict[str, Any]] = []
     link_buttons: list[dict[str, Any]] = []
     for idx, src in enumerate(sources):
-        display_name = (src.share_title or src.title)[:48]
+        is_obfuscated = "防和谐目录" in src.tags
+        if is_obfuscated and src.title:
+            display_name = src.title[:48]
+        else:
+            display_name = (src.share_title or src.title)[:48]
         title_md = f"[{display_name}]({src.shareurl})" if src.shareurl else f"**{display_name}**"
         tag_str = " ".join(f"`{t}`" for t in src.tags[:4])
         ep_note = src.episode_match_note or (
             f"✅ 有效（{src.file_count} 文件 / {src.dir_count} 目录）" if src.verified else "🔗 待验证"
         )
         extra_bits: list[str] = [ep_note]
+        if is_obfuscated and src.share_title:
+            extra_bits.append(f"防和谐名：{src.share_title[:24]}")
         if src.sub_dirs:
             extra_bits.append(f"目录：{' / '.join(src.sub_dirs[:3])}")
         if tag_str:

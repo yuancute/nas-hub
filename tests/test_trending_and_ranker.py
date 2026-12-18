@@ -187,3 +187,98 @@ def test_magnet_extract_and_rank() -> None:
     assert ranked[0].info_hash == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     assert ranked[0].size_hint == "52.3GB"
     assert "4K" in ranked[0].tags
+
+
+def test_anti_censorship_obfuscated_folder_matching() -> None:
+    from app.plugins.media.cards import build_search_results_card
+    from app.plugins.media.ranker import (
+        RankedSource,
+        is_literal_query_match,
+        is_unrelated_short_drama,
+        matches_query_content,
+        strip_invisible_chars,
+    )
+
+    q = "两京十五日"
+    # 1) 真实夸克防和谐目录名应全部命中
+    assert matches_query_content(q, "L 兩亰·十伍·曰", ["L 兩亰·十伍·曰"]) is True
+    assert matches_query_content(q, "liangjingshiwuriiii", ["liangjingshiwuriiii"]) is True
+    assert matches_query_content(q, "L 梁.静.食.物.日（2026）", ["L 梁.静.食.物.日（2026）"]) is True
+    assert matches_query_content(q, "L-俩-斤-15-日", ["L-俩-斤-15-日"]) is True
+    assert matches_query_content(q, "L 两@京@十@五@日", ["L 两@京@十@五@日"]) is True
+    assert matches_query_content(q, "LJSWR 4K", ["LJSWR 4K"]) is True
+    assert matches_query_content("庆余年", "青鱼念 4K", ["青鱼念 4K"]) is True
+
+    # 符号隔开属于字面命中，谐音/拼音/繁体属于防和谐命中
+    assert is_literal_query_match(q, "L 两@京@十@五@日", ["L 两@京@十@五@日"]) is True
+    assert is_literal_query_match(q, "L 兩亰·十伍·曰", ["L 兩亰·十伍·曰"]) is False
+    assert is_literal_query_match(q, "liangjingshiwuriiii", ["liangjingshiwuriiii"]) is False
+
+    # 2) 单剧正名帖 + 通用画质目录放行，合集帖 + 通用目录严格拦截
+    assert (
+        matches_query_content(
+            q,
+            "4K",
+            ["4K"],
+            source_title="两京十五日\u200e (2026) 全26集 4K HDR",
+        )
+        is True
+    )
+    assert (
+        matches_query_content(
+            q,
+            "4K",
+            ["4K"],
+            source_title="今日影视更新",
+        )
+        is False
+    )
+
+    # 3) 合集帖里的串台剧集必须继续拦截
+    assert matches_query_content(q, "F-峰-生-谁-起", ["F-峰-生-谁-起"]) is False
+    assert matches_query_content(q, "B-不-为-R-矢口-的-古攵-事", ["B-不-为-R-矢口-的-古攵-事"]) is False
+    assert matches_query_content(q, "狂飙 4K", ["狂飙 4K"]) is False
+    assert matches_query_content("庆余年", "狂飙 4K", ["狂飙 4K"]) is False
+
+    # 4) 零宽字符清理与 【有声】 过滤
+    assert strip_invisible_chars("两京十五日\u200e (2026)") == "两京十五日 (2026)"
+    assert is_unrelated_short_drama(q, "【有声】两京十五日") is True
+    assert is_unrelated_short_drama(q, "[有声] 两京十五日 全集") is True
+    assert is_unrelated_short_drama("有声有色", "有声有色 (2026) 4K") is False
+
+    # 5) 零宽字符在 rank_search_results 中不丢失片名匹配分
+    ranked = rank_search_results(
+        [
+            {
+                "note": "两京十五日\u200e (2026) 4K HDR 全26集",
+                "url": "https://pan.quark.cn/s/218c30918285",
+                "datetime": "2026-12-15T06:42:44Z",
+            },
+            {
+                "note": "【有声】两京十五日",
+                "url": "https://pan.quark.cn/s/audio1234567",
+                "datetime": "2026-12-17T06:42:44Z",
+            },
+        ],
+        query=q,
+    )
+    assert len(ranked) == 1
+    assert ranked[0].pwd_id == "218c30918285"
+    assert "\u200e" not in ranked[0].title
+
+    # 6) 卡片展示防和谐源时优先显示可读正名并附带防和谐目录名
+    src = RankedSource(
+        title="两京十五日 (2026) 4K HDR DV杜比视界 高码率 全26集",
+        shareurl="https://pan.quark.cn/s/218c30918285",
+        pwd_id="218c30918285",
+        tags=["4K", "HDR", "防和谐目录"],
+        verified=True,
+        share_title="L 兩亰·十伍·曰",
+        video_count=26,
+        max_episode=26,
+    )
+    card = build_search_results_card(query=q, sources=[src], session_token="tok1")
+    card_json = str(card)
+    assert "两京十五日 (2026) 4K HDR" in card_json
+    assert "防和谐名：L 兩亰·十伍·曰" in card_json
+

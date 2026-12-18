@@ -41,6 +41,7 @@ from app.plugins.media.ranker import (
     extract_season_folder_number,
     guess_media_category,
     is_audio_or_book_filename,
+    is_literal_query_match,
     is_unrelated_short_drama,
     is_video_filename,
     matches_query_content,
@@ -1379,11 +1380,12 @@ class MediaPlugin:
             share_title = str((data.get("share") or {}).get("title") or "").strip()
             root_names = [str(f.get("file_name") or "") for f in items if f.get("file_name")]
 
-            # 过滤合集串台或 AI 短剧/有声书
+            # 过滤合集串台或 AI 短剧/有声书（兼容热门版权剧防和谐目录名）
             if is_unrelated_short_drama(query, " ".join([share_title, *root_names[:3]])):
                 return "mismatch", None, ""
-            if not matches_query_content(query, share_title, root_names):
+            if not matches_query_content(query, share_title, root_names, source_title=src.title):
                 return "mismatch", None, ""
+            matched_obfuscated = not is_literal_query_match(query, share_title, root_names)
 
             stoken = str(data.get("stoken") or "")
             scan = await self._collect_video_files(
@@ -1404,6 +1406,8 @@ class MediaPlugin:
 
             src.verified = True
             src.share_title = share_title or (root_names[0] if root_names else src.title)
+            if matched_obfuscated and "防和谐目录" not in src.tags:
+                src.tags.append("防和谐目录")
             src.dir_count = dir_count
             src.file_count = file_count
             src.video_count = video_count
