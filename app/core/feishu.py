@@ -289,6 +289,7 @@ class FeishuGateway:
             )
 
             if target_reply_id:
+                use_thread = bool(root_id)
                 req = (
                     ReplyMessageRequest.builder()
                     .message_id(target_reply_id)
@@ -296,12 +297,27 @@ class FeishuGateway:
                         ReplyMessageRequestBody.builder()
                         .msg_type(msg_type)
                         .content(content)
-                        .reply_in_thread(bool(root_id))
+                        .reply_in_thread(use_thread)
                         .build()
                     )
                     .build()
                 )
                 res = self._client.im.v1.message.reply(req)
+                # 单聊(P2P)不支持 reply_in_thread=True（常见错误码 230071/230072），自动降级为普通回复
+                if not res.success() and use_thread and getattr(res, "code", None) in (230071, 230072):
+                    req = (
+                        ReplyMessageRequest.builder()
+                        .message_id(target_reply_id)
+                        .request_body(
+                            ReplyMessageRequestBody.builder()
+                            .msg_type(msg_type)
+                            .content(content)
+                            .reply_in_thread(False)
+                            .build()
+                        )
+                        .build()
+                    )
+                    res = self._client.im.v1.message.reply(req)
             else:
                 req = (
                     CreateMessageRequest.builder()

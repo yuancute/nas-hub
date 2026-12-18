@@ -477,3 +477,90 @@ def rank_search_results(
             mixed.append(c)
 
     return mixed
+
+
+MAGNET_LINK_RE = re.compile(r"(magnet:\?xt=urn:btih:[A-Za-z0-9]{32,40}[^\s\"'<>）)】\]]*)", re.IGNORECASE)
+ED2K_LINK_RE = re.compile(r"(ed2k://\|file\|[^\s\"'<>]+)", re.IGNORECASE)
+MAGNET_HASH_RE = re.compile(r"btih:([A-Za-z0-9]{32,40})", re.IGNORECASE)
+_SIZE_HINT_RE = re.compile(r"(?i)(\d+(?:\.\d+)?\s*(?:gb|gib|mb|mib|tb))")
+
+
+@dataclass
+class RankedMagnet:
+    title: str
+    magnet: str
+    info_hash: str
+    source_from: str = ""
+    datetime: str = ""
+    score: int = 0
+    tags: list[str] = field(default_factory=list)
+    size_hint: str = ""
+
+
+def extract_magnet_link(text: str) -> str:
+    """从任意转发文本中提取磁力链接。"""
+    if not text:
+        return ""
+    m = MAGNET_LINK_RE.search(text)
+    return m.group(1).rstrip(".,;!?，。；！？") if m else ""
+
+
+def extract_ed2k_link(text: str) -> str:
+    """从任意转发文本中提取电驴 ed2k 链接（供 NAS 迅雷下载）。"""
+    if not text:
+        return ""
+    m = ED2K_LINK_RE.search(text)
+    return m.group(1).rstrip(".,;!?，。；！？") if m else ""
+
+
+def extract_magnet_hash(magnet_url: str) -> str:
+    m = MAGNET_HASH_RE.search(magnet_url or "")
+    return m.group(1).lower() if m else ""
+
+
+def rank_magnet_results(
+    items: list[dict[str, Any]],
+    query: str = "",
+    limit: int = 6,
+) -> list[RankedMagnet]:
+    """过滤非磁力链接与无关短剧/有声书，按 info_hash 去重并结合片名匹配与画质评分排序。"""
+    dedup: dict[str, RankedMagnet] = {}
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or item.get("magnet") or "").strip()
+        if not url.lower().startswith("magnet:?"):
+            continue
+        info_hash = extract_magnet_hash(url)
+        if not info_hash:
+            continue
+        title = str(item.get("title") or item.get("note") or query or "未命名磁力").strip()
+        if is_unrelated_short_drama(query, title):
+            continue
+        if query and not matches_query_content(query, title, [title]):
+            continue
+        score, tags = score_source(title, query=query)
+        dt = str(item.get("datetime") or "").strip()
+        size_m = _SIZE_HINT_RE.search(title)
+        size_hint = size_m.group(1).upper().replace(" ", "") if size_m else ""
+        cand = RankedMagnet(
+            title=title,
+            magnet=url,
+            info_hash=info_hash,
+            source_from=str(item.get("source") or "").strip(),
+            datetime=dt,
+            score=score,
+            tags=tags,
+            size_hint=size_hint,
+        )
+        prev = dedup.get(info_hash)
+        if prev is None or (cand.score, cand.datetime) > (prev.score, prev.datetime):
+            dedup[info_hash] = cand
+
+    ranked = sorted(
+        dedup.values(),
+        key=lambda x: (x.score, x.datetime),
+        reverse=True,
+    )
+    return ranked[:limit]
+

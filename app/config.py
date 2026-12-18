@@ -30,6 +30,12 @@ class Settings(BaseSettings):
     qas_api_token: str = ""
     qas_quark_root_prefix: str = "/NAS"
     pansou_base_url: str = "http://pansou:8888"
+    qbittorrent_url: str = "http://qbittorrent:8080"
+    qbittorrent_username: str = ""
+    qbittorrent_password: str = ""
+    qbittorrent_save_root: str = "/video"
+    xunlei_url: str = "http://xunlei:2345"
+    xunlei_webui_hint: str = "http://192.168.31.24:2345"
     media_categories: str = "电视剧,动漫,电影,综艺,儿童"
 
     # 影视上新推荐配置

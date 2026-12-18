@@ -130,6 +130,63 @@ class QASClient:
             logger.warning("直连 PanSou 搜索失败: %s", exc)
             return []
 
+    async def search_pansou_by_types(
+        self,
+        query: str,
+        *,
+        cloud_types: list[str] | None = None,
+        refresh: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """直接调用 PanSou /api/search 获取指定类型（磁力 / 其他网盘）聚合结果。"""
+        if not self.pansou_url:
+            return {}
+        params: dict[str, str] = {
+            "kw": query,
+            "res": "merge",
+            "refresh": "true" if refresh else "false",
+        }
+        if cloud_types:
+            params["cloud_types"] = ",".join(cloud_types)
+        try:
+            async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
+                resp = await client.get(f"{self.pansou_url}/api/search", params=params)
+                resp.raise_for_status()
+                body = resp.json()
+                merged = (body.get("data") or {}).get("merged_by_type") or {}
+                if not isinstance(merged, dict):
+                    return {}
+                out: dict[str, list[dict[str, Any]]] = {}
+                for ctype, items in merged.items():
+                    if not isinstance(items, list):
+                        continue
+                    normalized: list[dict[str, Any]] = []
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        url = str(item.get("url") or "").strip()
+                        if not url:
+                            continue
+                        pwd = str(item.get("password") or "").strip()
+                        if pwd and ctype != "magnet" and "pwd=" not in url.lower():
+                            sep = "&" if "?" in url else "?"
+                            url = f"{url}{sep}pwd={pwd}"
+                        normalized.append(
+                            {
+                                "title": str(item.get("note") or query).strip(),
+                                "url": url,
+                                "password": pwd,
+                                "datetime": str(item.get("datetime") or ""),
+                                "source": str(item.get("source") or "pansou"),
+                                "cloud_type": str(ctype),
+                            }
+                        )
+                    if normalized:
+                        out[str(ctype)] = normalized
+                return out
+        except Exception as exc:
+            logger.warning("PanSou 多类型搜索失败: %s", exc)
+            return {}
+
     @staticmethod
     def build_subdir_shareurl(shareurl: str, dir_fid: str) -> str:
         """构造夸克子目录分享链接供 /get_share_detail 下钻读取真实文件列表。"""

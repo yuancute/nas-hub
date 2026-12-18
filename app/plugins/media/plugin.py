@@ -10,14 +10,19 @@ from app.config import Settings
 from app.core.feishu import FeishuGateway
 from app.core.models import CardActionEvent, CardActionResult, IncomingMessage, NotifyPayload
 from app.plugins.media.cards import (
+    build_bt_tasks_card,
+    build_confirm_magnet_card,
     build_confirm_save_card,
     build_loading_card,
+    build_magnet_pushed_card,
+    build_magnet_results_card,
     build_media_notify_card,
     build_search_results_card,
     build_task_saved_card,
     build_tasks_card,
     build_trending_card,
 )
+from app.plugins.media.qb_client import QBittorrentClient
 from app.plugins.media.qas_client import (
     BUILTIN_AUTO_PRESETS,
     EPISODIC_CATEGORIES,
@@ -29,6 +34,9 @@ from app.plugins.media.ranker import (
     analyze_video_files,
     clean_media_title,
     expand_search_queries,
+    extract_ed2k_link,
+    extract_magnet_hash,
+    extract_magnet_link,
     extract_quark_link,
     extract_season_folder_number,
     guess_media_category,
@@ -36,16 +44,19 @@ from app.plugins.media.ranker import (
     is_unrelated_short_drama,
     is_video_filename,
     matches_query_content,
+    rank_magnet_results,
     rank_search_results,
     rescore_verified_source,
     strip_trailing_season_tag,
 )
 from app.plugins.media.trending import TrendingItem, TrendingService
+from app.plugins.media.xunlei_client import XunleiClient, XunleiClientError
 from app.storage import HubStorage
 
 logger = logging.getLogger(__name__)
 
 SEARCH_PREFIX_RE = re.compile(r"^(?:/?搜(?:索|片)?|/?找(?:片)?|/?追(?:剧|番|更)?|/?search)\s+(.+)$", re.IGNORECASE)
+MAGNET_SEARCH_PREFIX_RE = re.compile(r"^(?:/?磁力|/?种子|/?bt|/?magnet)\s+(.+)$", re.IGNORECASE)
 
 TRENDING_KEYWORDS: dict[str, list[str]] = {
     "上新": [],
@@ -70,6 +81,7 @@ TRENDING_KEYWORDS: dict[str, list[str]] = {
 }
 
 TASK_LIST_KEYWORDS = {"追更", "追更列表", "任务", "任务列表", "/tasks", "查看追更"}
+BT_TASK_LIST_KEYWORDS = {"下载", "下载进度", "下载列表", "磁力任务", "bt", "/bt", "/downloads"}
 
 
 @dataclass
@@ -187,6 +199,8 @@ class MediaPlugin:
         feishu: FeishuGateway,
         qas: QASClient | None = None,
         trending: TrendingService | None = None,
+        qb: QBittorrentClient | None = None,
+        xunlei: XunleiClient | None = None,
         deep_catchup_delay: float = 2.5,
     ) -> None:
         self.settings = settings
@@ -194,6 +208,8 @@ class MediaPlugin:
         self.feishu = feishu
         self.qas = qas or QASClient(settings)
         self.trending = trending or TrendingService()
+        self.qb = qb or QBittorrentClient(settings)
+        self.xunlei = xunlei or XunleiClient(settings)
         self.deep_catchup_delay = deep_catchup_delay
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
@@ -203,6 +219,22 @@ class MediaPlugin:
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
+    def _reply_context_for_action(self, event: CardActionEvent) -> tuple[str, str]:
+        """
+        为卡片按钮回调计算回复上下文 (root_id, reply_to_message_id)：
+        在飞书话题群中，直接回复被点击卡片的 open_message_id 并开启 reply_in_thread，
+        可以让新推送的搜源/任务卡片严格留在当前固定话题内，不再在群外新建独立话题；
+        单聊场景下 FeishuGateway 会自动降级为普通回复。
+        """
+        reply_to = (event.open_message_id or "").strip()
+        bound_root = ""
+        for route in self.storage.get_targets_for_channel(self.channel):
+            if route.chat_id == event.chat_id and route.root_id:
+                bound_root = route.root_id
+                break
+        root_id = bound_root or reply_to
+        return root_id, reply_to
+
     # ---------- 消息匹配与路由 ----------
 
     def can_handle_message(self, msg: IncomingMessage, bound_channel: str | None) -> bool:
@@ -210,11 +242,11 @@ class MediaPlugin:
         if not text:
             return False
         low = text.lower()
-        if extract_quark_link(text)[0]:
+        if extract_quark_link(text)[0] or extract_magnet_link(text) or extract_ed2k_link(text):
             return True
-        if low in TRENDING_KEYWORDS or low in TASK_LIST_KEYWORDS:
+        if low in TRENDING_KEYWORDS or low in TASK_LIST_KEYWORDS or low in BT_TASK_LIST_KEYWORDS:
             return True
-        if SEARCH_PREFIX_RE.match(text):
+        if SEARCH_PREFIX_RE.match(text) or MAGNET_SEARCH_PREFIX_RE.match(text):
             return True
         if bound_channel == self.channel and not text.startswith("/") and 1 <= len(text) <= 32:
             return True
@@ -236,6 +268,17 @@ class MediaPlugin:
             )
             return True
 
+        magnet_url = extract_magnet_link(text) or extract_ed2k_link(text)
+        if magnet_url:
+            await self._handle_magnet_link(
+                chat_id=msg.chat_id,
+                root_id=msg.root_id,
+                reply_to_message_id=reply_mid,
+                magnet_url=magnet_url,
+                raw_text=text,
+            )
+            return True
+
         if low in TRENDING_KEYWORDS:
             cats = TRENDING_KEYWORDS[low] or self.settings.trending_category_list
             await self._send_trending(
@@ -252,6 +295,25 @@ class MediaPlugin:
                 chat_id=msg.chat_id,
                 root_id=msg.root_id,
                 reply_to_message_id=reply_mid,
+            )
+            return True
+
+        if low in BT_TASK_LIST_KEYWORDS:
+            await self._send_bt_tasks(
+                chat_id=msg.chat_id,
+                root_id=msg.root_id,
+                reply_to_message_id=reply_mid,
+            )
+            return True
+
+        mm = MAGNET_SEARCH_PREFIX_RE.match(text)
+        if mm:
+            query = mm.group(1).strip()
+            await self._handle_magnet_search_command(
+                chat_id=msg.chat_id,
+                root_id=msg.root_id,
+                reply_to_message_id=reply_mid,
+                query=query,
             )
             return True
 
@@ -285,6 +347,7 @@ class MediaPlugin:
     async def handle_card_action(self, event: CardActionEvent) -> CardActionResult:
         action = event.action_id
         val = event.value
+        root_id, reply_mid = self._reply_context_for_action(event)
 
         if action == "media.trending":
             cat = str(val.get("category") or "").strip().lower()
@@ -294,6 +357,8 @@ class MediaPlugin:
                     chat_id=event.chat_id,
                     message_id=event.open_message_id,
                     categories=cats,
+                    root_id=root_id,
+                    reply_to_message_id=reply_mid,
                 )
             )
             return CardActionResult(toast="正在拉取最新热播上新榜…", toast_type="info")
@@ -303,9 +368,22 @@ class MediaPlugin:
                 self._bg_send_or_update_tasks(
                     chat_id=event.chat_id,
                     message_id=event.open_message_id,
+                    root_id=root_id,
+                    reply_to_message_id=reply_mid,
                 )
             )
             return CardActionResult(toast="正在加载追更任务列表…", toast_type="info")
+
+        if action == "media.bt_tasks":
+            self._spawn(
+                self._bg_send_or_update_bt_tasks(
+                    chat_id=event.chat_id,
+                    message_id=event.open_message_id,
+                    root_id=root_id,
+                    reply_to_message_id=reply_mid,
+                )
+            )
+            return CardActionResult(toast="正在查询 NAS 迅雷 & qBittorrent 下载进度…", toast_type="info")
 
         if action == "media.search":
             query = str(val.get("query") or "").strip()
@@ -332,6 +410,8 @@ class MediaPlugin:
                     expected_episodes=expected_episodes,
                     episodes_badge=episodes_badge,
                     exclude_pwd_ids=exclude_pwd_ids or None,
+                    root_id=root_id,
+                    reply_to_message_id=reply_mid,
                 )
             )
             toast_msg = (
@@ -342,6 +422,80 @@ class MediaPlugin:
             return CardActionResult(
                 toast=toast_msg,
                 toast_type="info",
+            )
+
+        if action == "media.search_magnet":
+            query = str(val.get("query") or "").strip()
+            hint_category = str(val.get("hint_category") or "").strip()
+            if not query:
+                return CardActionResult(toast="缺少搜索片名", toast_type="error")
+            self._spawn(
+                self._bg_search_magnet_and_send(
+                    chat_id=event.chat_id,
+                    query=query,
+                    hint_category=hint_category,
+                    root_id=root_id,
+                    reply_to_message_id=reply_mid,
+                )
+            )
+            return CardActionResult(
+                toast=f"正在为《{query}》搜索磁力/BT 与其他网盘兜底源…",
+                toast_type="info",
+            )
+
+        if action == "media.select_magnet":
+            token = str(val.get("token") or "")
+            idx = int(val.get("index", 0))
+            session = self.storage.get_session(token)
+            if not session:
+                return CardActionResult(toast="该磁力搜索结果已过期，请重新搜索", toast_type="warning")
+            magnets = session.get("magnets") or []
+            if idx < 0 or idx >= len(magnets):
+                return CardActionResult(toast="无效的磁力序号", toast_type="error")
+            selected = magnets[idx]
+            card = self._build_confirm_magnet_card_for_item(
+                query=str(session.get("query") or ""),
+                magnet=str(selected.get("magnet") or ""),
+                magnet_title=str(selected.get("title") or ""),
+                info_hash=str(selected.get("info_hash") or ""),
+                hint_category=str(session.get("hint_category") or ""),
+            )
+            return CardActionResult(
+                toast="请选择下载引擎（迅雷主推 / qB 备用）与分类目录",
+                toast_type="info",
+                updated_card=card,
+            )
+
+        if action == "media.confirm_magnet":
+            token = str(val.get("token") or "")
+            category = str(val.get("category") or "电视剧").strip()
+            engine = str(val.get("engine") or "xunlei").strip().lower()
+            if engine not in {"xunlei", "qb"}:
+                engine = "xunlei"
+            session = self.storage.get_session(token)
+            if not session:
+                return CardActionResult(toast="确认卡片已过期，请重新选择磁力源", toast_type="warning")
+            taskname = str(session.get("taskname") or "未命名")
+            engine_name = "NAS 迅雷" if engine == "xunlei" else "NAS qBittorrent"
+            self._spawn(
+                self._bg_confirm_magnet_download(
+                    chat_id=event.chat_id,
+                    message_id=event.open_message_id,
+                    session=session,
+                    session_token=token,
+                    category=category,
+                    engine=engine,
+                    root_id=root_id,
+                    reply_to_message_id=reply_mid,
+                )
+            )
+            return CardActionResult(
+                toast=f"正在推送《{taskname}》到 {engine_name}…",
+                toast_type="info",
+                updated_card=build_loading_card(
+                    f"正在推送《{taskname}》",
+                    f"引擎：**{engine_name}** · 分类：**{category}** · 正在提交下载任务…",
+                ),
             )
 
         if action == "media.select_source":
@@ -361,6 +515,8 @@ class MediaPlugin:
                     query=str(session.get("query") or ""),
                     source=selected,
                     hint_category=str(session.get("hint_category") or ""),
+                    root_id=root_id,
+                    reply_to_message_id=reply_mid,
                 )
             )
             return CardActionResult(
@@ -385,6 +541,8 @@ class MediaPlugin:
                     message_id=event.open_message_id,
                     session=session,
                     category=category,
+                    root_id=root_id,
+                    reply_to_message_id=reply_mid,
                 )
             )
             return CardActionResult(
@@ -404,6 +562,8 @@ class MediaPlugin:
                     chat_id=event.chat_id,
                     index=idx,
                     taskname=taskname,
+                    root_id=root_id,
+                    reply_to_message_id=reply_mid,
                 )
             )
             return CardActionResult(
@@ -501,6 +661,8 @@ class MediaPlugin:
         chat_id: str,
         message_id: str,
         categories: list[str],
+        root_id: str = "",
+        reply_to_message_id: str = "",
     ) -> None:
         digest = await self.trending.fetch_digest(
             categories=categories,
@@ -508,7 +670,12 @@ class MediaPlugin:
         )
         card = build_trending_card(digest, is_scheduled=False, categories_requested=categories)
         if not await self.feishu.update_card(message_id, card):
-            await self.feishu.send_card(chat_id=chat_id, card=card)
+            await self.feishu.send_card(
+                chat_id=chat_id,
+                card=card,
+                root_id=root_id,
+                reply_to_message_id=reply_to_message_id,
+            )
 
     async def _send_task_list(
         self,
@@ -535,7 +702,13 @@ class MediaPlugin:
             reply_to_message_id=reply_to_message_id,
         )
 
-    async def _bg_send_or_update_tasks(self, chat_id: str, message_id: str) -> None:
+    async def _bg_send_or_update_tasks(
+        self,
+        chat_id: str,
+        message_id: str,
+        root_id: str = "",
+        reply_to_message_id: str = "",
+    ) -> None:
         try:
             data = await self.qas.get_data()
             card = build_tasks_card(data.get("tasklist") or [])
@@ -547,7 +720,68 @@ class MediaPlugin:
                 summary_lines=[],
                 error=f"读取任务失败：{exc}",
             )
-        await self.feishu.send_card(chat_id=chat_id, card=card)
+        await self.feishu.send_card(
+            chat_id=chat_id,
+            card=card,
+            root_id=root_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+    async def _build_download_tasks_card(self) -> dict[str, Any]:
+        async def _fetch_xl() -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+            try:
+                tasks, meta = await self.xunlei.list_tasks(limit=10)
+                return tasks, meta, ""
+            except Exception as exc:
+                return [], {}, str(exc)
+
+        async def _fetch_qb() -> tuple[list[dict[str, Any]], str]:
+            try:
+                torrents = await self.qb.list_torrents(limit=10)
+                return torrents, ""
+            except Exception as exc:
+                return [], str(exc)
+
+        (xl_tasks, xl_meta, xl_err), (qb_torrents, qb_err) = await asyncio.gather(
+            _fetch_xl(),
+            _fetch_qb(),
+        )
+        return build_bt_tasks_card(
+            qb_torrents,
+            xunlei_tasks=xl_tasks,
+            xunlei_meta=xl_meta,
+            xunlei_error=xl_err,
+            error=qb_err,
+        )
+
+    async def _send_bt_tasks(
+        self,
+        chat_id: str,
+        root_id: str = "",
+        reply_to_message_id: str = "",
+    ) -> None:
+        card = await self._build_download_tasks_card()
+        await self.feishu.send_card(
+            chat_id=chat_id,
+            card=card,
+            root_id=root_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+    async def _bg_send_or_update_bt_tasks(
+        self,
+        chat_id: str,
+        message_id: str,
+        root_id: str = "",
+        reply_to_message_id: str = "",
+    ) -> None:
+        card = await self._build_download_tasks_card()
+        await self.feishu.send_card(
+            chat_id=chat_id,
+            card=card,
+            root_id=root_id,
+            reply_to_message_id=reply_to_message_id,
+        )
 
     async def _handle_search_command(
         self,
@@ -594,6 +828,8 @@ class MediaPlugin:
         expected_episodes: int = 0,
         episodes_badge: str = "",
         exclude_pwd_ids: set[str] | None = None,
+        root_id: str = "",
+        reply_to_message_id: str = "",
     ) -> None:
         card = await self._search_and_build_card(
             query=query,
@@ -603,7 +839,220 @@ class MediaPlugin:
             episodes_badge=episodes_badge,
             exclude_pwd_ids=exclude_pwd_ids,
         )
-        await self.feishu.send_card(chat_id=chat_id, card=card)
+        await self.feishu.send_card(
+            chat_id=chat_id,
+            card=card,
+            root_id=root_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+    async def _handle_magnet_search_command(
+        self,
+        chat_id: str,
+        root_id: str,
+        reply_to_message_id: str,
+        query: str,
+        hint_category: str = "",
+    ) -> None:
+        placeholder_id = await self.feishu.send_card(
+            chat_id=chat_id,
+            card=build_loading_card(
+                f"正在搜《{query}》磁力源",
+                "正在通过 PanSou 检索磁力/BT 与其他网盘兜底源，请稍候…",
+            ),
+            root_id=root_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+        card = await self._search_magnet_and_build_card(query=query, hint_category=hint_category)
+        if placeholder_id and await self.feishu.update_card(placeholder_id, card):
+            return
+        await self.feishu.send_card(
+            chat_id=chat_id,
+            card=card,
+            root_id=root_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+    async def _bg_search_magnet_and_send(
+        self,
+        chat_id: str,
+        query: str,
+        hint_category: str = "",
+        root_id: str = "",
+        reply_to_message_id: str = "",
+    ) -> None:
+        card = await self._search_magnet_and_build_card(query=query, hint_category=hint_category)
+        await self.feishu.send_card(
+            chat_id=chat_id,
+            card=card,
+            root_id=root_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+    async def _search_magnet_and_build_card(
+        self,
+        query: str,
+        hint_category: str = "",
+    ) -> dict[str, Any]:
+        target_types = ["magnet", "uc", "baidu", "115", "tianyi", "xunlei", "123", "aliyun"]
+        merged = await self.qas.search_pansou_by_types(query, cloud_types=target_types, refresh=False)
+        raw_magnets = list(merged.get("magnet") or [])
+        magnets = rank_magnet_results(raw_magnets, query=query, limit=5)
+
+        # 若主词未命中磁力，自动按扩词（去季号/补 4K）再兜底搜一次
+        if not magnets:
+            for eq in expand_search_queries(query, hint_category=hint_category)[:2]:
+                extra = await self.qas.search_pansou_by_types(eq, cloud_types=["magnet"], refresh=False)
+                raw_magnets.extend(extra.get("magnet") or [])
+            magnets = rank_magnet_results(raw_magnets, query=query, limit=5)
+
+        other_clouds = {k: v for k, v in merged.items() if k != "magnet" and v}
+        token = self.storage.create_session(
+            plugin=self.name,
+            payload={
+                "query": query,
+                "hint_category": hint_category,
+                "magnets": [
+                    {
+                        "title": m.title,
+                        "magnet": m.magnet,
+                        "info_hash": m.info_hash,
+                        "size_hint": m.size_hint,
+                    }
+                    for m in magnets
+                ],
+            },
+        )
+        return build_magnet_results_card(
+            query=query,
+            magnets=magnets,
+            session_token=token,
+            other_clouds=other_clouds,
+            hint_category=hint_category,
+        )
+
+    def _build_confirm_magnet_card_for_item(
+        self,
+        *,
+        query: str,
+        magnet: str,
+        magnet_title: str,
+        info_hash: str,
+        hint_category: str = "",
+    ) -> dict[str, Any]:
+        is_ed2k = magnet.lower().startswith("ed2k://")
+        taskname = clean_media_title(query or magnet_title, fallback="未命名影视")
+        rec_cat = hint_category or guess_media_category(f"{taskname} {magnet_title}")
+        if rec_cat not in self.settings.category_list:
+            rec_cat = self.settings.category_list[0]
+        token = self.storage.create_session(
+            plugin=self.name,
+            payload={
+                "taskname": taskname,
+                "magnet": magnet,
+                "magnet_title": magnet_title or taskname,
+                "info_hash": info_hash or extract_magnet_hash(magnet),
+                "recommended_category": rec_cat,
+                "is_ed2k": is_ed2k,
+            },
+        )
+        return build_confirm_magnet_card(
+            taskname=taskname,
+            magnet_title=magnet_title or taskname,
+            info_hash=info_hash or extract_magnet_hash(magnet),
+            recommended_category=rec_cat,
+            categories=self.settings.category_list,
+            session_token=token,
+            save_root=self.settings.qbittorrent_save_root,
+            is_ed2k=is_ed2k,
+        )
+
+    async def _handle_magnet_link(
+        self,
+        chat_id: str,
+        root_id: str,
+        reply_to_message_id: str,
+        magnet_url: str,
+        raw_text: str,
+    ) -> None:
+        hint_title = clean_media_title(raw_text.replace(magnet_url, "").strip(), fallback="")
+        is_ed2k = magnet_url.lower().startswith("ed2k://")
+        if not hint_title and is_ed2k:
+            parts = magnet_url.split("|")
+            if len(parts) >= 3 and parts[2]:
+                hint_title = clean_media_title(parts[2], fallback="")
+        fallback_label = "电驴资源" if is_ed2k else f"磁力资源 {extract_magnet_hash(magnet_url)[:8]}"
+        card = self._build_confirm_magnet_card_for_item(
+            query=hint_title,
+            magnet=magnet_url,
+            magnet_title=hint_title or fallback_label,
+            info_hash=extract_magnet_hash(magnet_url),
+        )
+        await self.feishu.send_card(
+            chat_id=chat_id,
+            card=card,
+            root_id=root_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+    async def _bg_confirm_magnet_download(
+        self,
+        chat_id: str,
+        message_id: str,
+        session: dict[str, Any],
+        category: str,
+        engine: str = "xunlei",
+        session_token: str = "",
+        root_id: str = "",
+        reply_to_message_id: str = "",
+    ) -> None:
+        taskname = str(session.get("taskname") or "未命名影视")
+        magnet = str(session.get("magnet") or "")
+        magnet_title = str(session.get("magnet_title") or taskname)
+        is_ed2k = bool(session.get("is_ed2k")) or magnet.lower().startswith("ed2k://")
+        if is_ed2k:
+            engine = "xunlei"
+
+        if engine == "xunlei":
+            save_path = self.xunlei.build_save_path(category, taskname)
+            try:
+                xl_res = await self.xunlei.add_url_task(magnet, category=category, title=taskname)
+                save_path = str(xl_res.get("save_path") or save_path)
+                display_title = str(xl_res.get("name") or magnet_title)
+                error = ""
+            except XunleiClientError as exc:
+                display_title = magnet_title
+                error = str(exc)
+            except Exception as exc:
+                display_title = magnet_title
+                error = f"连接 NAS 迅雷失败：{exc}"
+        else:
+            save_path = self.qb.build_save_path(category, taskname)
+            display_title = magnet_title
+            res = await self.qb.add_magnet(
+                magnet,
+                save_path=save_path,
+                category=category,
+            )
+            error = "" if res.get("success") else str(res.get("message") or "推送失败")
+
+        card = build_magnet_pushed_card(
+            taskname=taskname,
+            save_path=save_path,
+            magnet_title=display_title,
+            engine=engine,
+            error=error,
+            fallback_token=session_token,
+            fallback_category=category,
+            allow_qb_fallback=not is_ed2k,
+        )
+        if not await self.feishu.update_card(message_id, card):
+            await self.feishu.send_card(
+                chat_id=chat_id,
+                card=card,
+                root_id=root_id,
+                reply_to_message_id=reply_to_message_id,
+            )
 
     async def _search_and_build_card(
         self,
@@ -1018,6 +1467,8 @@ class MediaPlugin:
         query: str,
         source: dict[str, Any],
         hint_category: str = "",
+        root_id: str = "",
+        reply_to_message_id: str = "",
     ) -> None:
         card = await self._build_confirm_card_for_url(
             share_url=str(source.get("shareurl") or ""),
@@ -1025,7 +1476,12 @@ class MediaPlugin:
             hint_category=hint_category,
         )
         if not await self.feishu.update_card(message_id, card):
-            await self.feishu.send_card(chat_id=chat_id, card=card)
+            await self.feishu.send_card(
+                chat_id=chat_id,
+                card=card,
+                root_id=root_id,
+                reply_to_message_id=reply_to_message_id,
+            )
 
     async def _build_confirm_card_for_url(
         self,
@@ -1202,6 +1658,8 @@ class MediaPlugin:
         message_id: str,
         session: dict[str, Any],
         category: str,
+        root_id: str = "",
+        reply_to_message_id: str = "",
     ) -> None:
         taskname = str(session.get("taskname") or "未命名影视")
         shareurl = str(session.get("shareurl") or "")
@@ -1301,13 +1759,20 @@ class MediaPlugin:
             )
 
         if not await self.feishu.update_card(message_id, card):
-            await self.feishu.send_card(chat_id=chat_id, card=card)
+            await self.feishu.send_card(
+                chat_id=chat_id,
+                card=card,
+                root_id=root_id,
+                reply_to_message_id=reply_to_message_id,
+            )
 
     async def _bg_run_existing_task(
         self,
         chat_id: str,
         index: int,
         taskname: str,
+        root_id: str = "",
+        reply_to_message_id: str = "",
     ) -> None:
         try:
             qas_data = await self.qas.get_data()
@@ -1318,7 +1783,12 @@ class MediaPlugin:
             else:
                 target = next((t for t in tasklist if t.get("taskname") == taskname), None)
             if not target:
-                await self.feishu.send_text(chat_id, f"❌ 未找到追更任务：{taskname}")
+                await self.feishu.send_text(
+                    chat_id,
+                    f"❌ 未找到追更任务：{taskname}",
+                    root_id=root_id,
+                    reply_to_message_id=reply_to_message_id,
+                )
                 return
             lines = await self.qas.run_task_now(target)
             summary = summarize_qas_output(lines)
@@ -1332,6 +1802,16 @@ class MediaPlugin:
                 warning=warning_msg,
                 shareurl=str(target.get("shareurl") or ""),
             )
-            await self.feishu.send_card(chat_id=chat_id, card=card)
+            await self.feishu.send_card(
+                chat_id=chat_id,
+                card=card,
+                root_id=root_id,
+                reply_to_message_id=reply_to_message_id,
+            )
         except Exception as exc:
-            await self.feishu.send_text(chat_id, f"❌ 运行任务《{taskname}》失败：{exc}")
+            await self.feishu.send_text(
+                chat_id,
+                f"❌ 运行任务《{taskname}》失败：{exc}",
+                root_id=root_id,
+                reply_to_message_id=reply_to_message_id,
+            )

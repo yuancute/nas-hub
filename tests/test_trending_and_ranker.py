@@ -146,3 +146,44 @@ def test_expand_search_queries_and_exclude_pwd_ids() -> None:
     second_page = rank_search_results(raw, query="两京十五日", limit=4, exclude_pwd_ids=first_ids)
     assert len(second_page) == 4
     assert first_ids.isdisjoint({c.pwd_id for c in second_page})
+
+
+def test_magnet_extract_and_rank() -> None:
+    from app.plugins.media.ranker import extract_magnet_hash, extract_magnet_link, rank_magnet_results
+
+    raw_text = "两京十五日 4K magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test 速下"
+    mag = extract_magnet_link(raw_text)
+    assert mag.startswith("magnet:?xt=urn:btih:0123456789abcdef")
+    assert extract_magnet_hash(mag) == "0123456789abcdef0123456789abcdef01234567"
+
+    items = [
+        {
+            "title": "两京十五日 1080P 全26集 18.5GB",
+            "url": "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "datetime": "2026-12-17",
+            "source": "clmao",
+        },
+        {
+            "title": "两京十五日 4K 杜比视界 全26集 52.3GB",
+            "url": "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "datetime": "2026-12-18",
+            "source": "cldi",
+        },
+        {
+            "title": "两京十五日 同hash重复项",
+            "url": "magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB&dn=dup",
+            "datetime": "2026-12-16",
+            "source": "dup",
+        },
+        {
+            "title": "完全无关的电影 4K",
+            "url": "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc",
+            "datetime": "2026-12-18",
+            "source": "other",
+        },
+    ]
+    ranked = rank_magnet_results(items, query="两京十五日", limit=5)
+    assert len(ranked) == 2
+    assert ranked[0].info_hash == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert ranked[0].size_hint == "52.3GB"
+    assert "4K" in ranked[0].tags

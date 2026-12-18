@@ -11,7 +11,7 @@ services:
       - TZ=Asia/Shanghai
       - DATA_DIR=/app/data
       # 飞书长连接、豆瓣与内网服务全部直连，严禁全局劫持
-      - NO_PROXY=localhost,127.0.0.1,quark-auto-save,pansou,openlist,open.feishu.cn,m.douban.com
+      - NO_PROXY=localhost,127.0.0.1,quark-auto-save,pansou,openlist,qbittorrent,xunlei,open.feishu.cn,m.douban.com
     volumes:
       - ./data:/app/data
     networks:

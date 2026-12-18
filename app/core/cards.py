@@ -76,8 +76,8 @@ def link_button(text: str, url: str, btn_type: str = "default") -> dict[str, Any
     }
 
 
-def action_row(buttons: list[dict[str, Any]]) -> dict[str, Any]:
-    return {"tag": "action", "actions": buttons}
+def action_row(buttons: list[dict[str, Any]], layout: str = "flow") -> dict[str, Any]:
+    return {"tag": "action", "layout": layout, "actions": buttons}
 
 
 def build_notify_card(payload: NotifyPayload, actions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -102,8 +102,9 @@ def build_help_card(bound_channel: str | None = None, llm_enabled: bool = False)
         "• `新剧` / `新番` / `新电影` / `新综艺`：按品类查看上新榜（自带「🔍 搜源追更」按钮）\n\n"
         "**🎬 飞书影视追更**\n"
         "• `搜 片名`（或在已绑定影视群/话题直接发片名）：搜夸克源 → 卡片选源 → 一键入库追更\n"
+        "• `磁力 片名` 或 **直接转发磁力/电驴链接**：搜 PanSou 磁力/BT 源 → 可选 **⚡ 迅雷高速（主）** 或 **🧲 qBittorrent（备）** 离线下载\n"
         "• **直接转发夸克分享链接**：自动解析目录 & 推荐命名正则 → 选分类一键转存并同步到 NAS\n"
-        "• `追更` / `任务`：查看全部追更任务，支持卡片一键立即同步或换源\n\n"
+        "• `追更` / `任务`：查看夸克追更任务 · `下载` / `下载进度`：查看迅雷 & qB 离线下载进度\n\n"
         "**⚙️ 频道绑定**\n"
         "• `/bind media`：将当前群或话题绑定为影视频道（接收定时上新推荐 & 追更通知）\n"
         "• `/unbind`：取消当前绑定 · `/routes`：查看所有绑定 · `/whoami`：查看我的 open_id\n"

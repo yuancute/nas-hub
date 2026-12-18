@@ -30,7 +30,13 @@ class FakeFeishu:
     ) -> str:
         msg_id = f"om_txt_{len(self.sent_texts) + 1}"
         self.sent_texts.append(
-            {"message_id": msg_id, "chat_id": chat_id, "text": text, "root_id": root_id}
+            {
+                "message_id": msg_id,
+                "chat_id": chat_id,
+                "text": text,
+                "root_id": root_id,
+                "reply_to_message_id": reply_to_message_id,
+            }
         )
         return msg_id
 
@@ -43,7 +49,13 @@ class FakeFeishu:
     ) -> str:
         msg_id = f"om_card_{len(self.sent_cards) + 1}"
         self.sent_cards.append(
-            {"message_id": msg_id, "chat_id": chat_id, "card": card, "root_id": root_id}
+            {
+                "message_id": msg_id,
+                "chat_id": chat_id,
+                "card": card,
+                "root_id": root_id,
+                "reply_to_message_id": reply_to_message_id,
+            }
         )
         return msg_id
 
@@ -846,5 +858,287 @@ def test_deep_search_auto_expands_queries_when_alive_sources_insufficient(tmp_pa
         text = str(card)
         assert "https://pan.quark.cn/s/expandlive1" in text
         assert "已扩词" in text
+
+    asyncio.run(_run())
+
+
+def test_trending_mobile_compact_buttons_and_card_actions_stay_in_topic(tmp_path: Path) -> None:
+    async def _run() -> None:
+        _, storage, feishu, _, router, plugin = _build_env(tmp_path)
+
+        # 绑定固定话题
+        storage.bind_route("media", "oc_group_1", "om_topic_fixed")
+
+        # 推送上新卡片 → 检查手机端按钮为超短「搜 1」+ layout="flow"
+        targets = router.resolve_notify_targets(NotifyPayload(channel="media", title="t"))
+        await plugin.push_scheduled_trending(targets)
+        trending_card = feishu.sent_cards[0]["card"]
+        action_blocks = [el for el in trending_card["elements"] if el.get("tag") == "action"]
+        assert action_blocks
+        assert all(el.get("layout") == "flow" for el in action_blocks)
+        first_search_btn = action_blocks[0]["actions"][0]
+        assert first_search_btn["text"]["content"] == "搜 1"
+
+        # 在固定话题内点击卡片上的搜源按钮 → 新卡片必须回复到原话题（带 root_id 和 reply_to_message_id）
+        await router.dispatch_card_action(
+            CardActionEvent(
+                action_id="media.search",
+                operator_open_id="ou_owner",
+                chat_id="oc_group_1",
+                open_message_id="om_trending_msg",
+                value=first_search_btn["value"],
+            )
+        )
+        await asyncio.gather(*list(plugin._bg_tasks))
+        sent = feishu.sent_cards[-1]
+        assert sent["root_id"] == "om_topic_fixed"
+        assert sent["reply_to_message_id"] == "om_trending_msg"
+
+    asyncio.run(_run())
+
+
+def test_magnet_fallback_search_confirm_and_bt_progress_flow(tmp_path: Path) -> None:
+    async def _run() -> None:
+        from app.plugins.media.xunlei_client import XunleiNotLoggedInError
+
+        _, storage, feishu, qas, router, plugin = _build_env(tmp_path)
+        storage.bind_route("media", "oc_group_1", "om_topic_fixed")
+
+        added_magnets: list[dict[str, Any]] = []
+        added_xunlei: list[dict[str, Any]] = []
+        xl_logged_in = {"ok": False}
+
+        class FakeQB:
+            is_configured = True
+
+            def build_save_path(self, category: str, media_name: str) -> str:
+                return f"/video/{category}/{media_name}"
+
+            async def add_magnet(self, magnet_url: str, *, save_path: str, category: str = "", tags: str = "nas-hub") -> dict[str, Any]:
+                added_magnets.append({"magnet": magnet_url, "save_path": save_path, "category": category})
+                return {"success": True, "save_path": save_path, "message": "ok"}
+
+            async def list_torrents(self, limit: int = 12) -> list[dict[str, Any]]:
+                return [
+                    {
+                        "hash": "abc123",
+                        "name": "两京十五日.S01.4K.WEB-DL",
+                        "state": "downloading",
+                        "state_label": "⬇️ 下载中",
+                        "progress_pct": 42.5,
+                        "size_str": "18.2 GB",
+                        "dlspeed": 12_500_000,
+                        "dlspeed_str": "11.9 MB/s",
+                        "eta_str": "14m20s",
+                        "save_path": "/video/电视剧/两京十五日",
+                    }
+                ]
+
+        class FakeXunlei:
+            def build_save_path(self, category: str, title: str) -> str:
+                return f"/video/{category}/{title}"
+
+            async def add_url_task(self, url: str, *, category: str, title: str) -> dict[str, Any]:
+                if not xl_logged_in["ok"]:
+                    raise XunleiNotLoggedInError("NAS 迅雷尚未扫码登录，请先打开 http://192.168.31.24:2345")
+                save_path = self.build_save_path(category, title)
+                added_xunlei.append({"url": url, "save_path": save_path, "category": category, "title": title})
+                return {"name": title, "save_path": save_path, "task_id": "xl_1"}
+
+            async def list_tasks(self, limit: int = 10) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                return (
+                    [
+                        {
+                            "engine": "xunlei",
+                            "id": "xl_1",
+                            "name": "沙丘2.4K.HDR.mkv",
+                            "progress_pct": 88.0,
+                            "state_label": "⚡ 迅雷下载中",
+                            "size_str": "24.0 GB",
+                            "dlspeed_str": "38.5 MB/s",
+                            "eta_str": "",
+                            "save_path": "/video/电影/沙丘2",
+                        }
+                    ],
+                    {
+                        "logged_in": True,
+                        "username": "yuancute",
+                        "is_vip": True,
+                        "vip_level": 7,
+                        "webui_hint": "http://192.168.31.24:2345",
+                    },
+                )
+
+        async def _fake_pansou_types(query: str, *, cloud_types=None, refresh: bool = False) -> dict[str, list[dict[str, Any]]]:
+            return {
+                "magnet": [
+                    {
+                        "title": f"{query} 4K 全26集 36.5GB",
+                        "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                        "datetime": "2026-12-18",
+                        "source": "clmao",
+                    }
+                ],
+                "baidu": [
+                    {
+                        "title": f"{query} 百度4K备份",
+                        "url": "https://pan.baidu.com/s/1abc?pwd=1234",
+                        "datetime": "2026-12-18",
+                        "source": "pansou",
+                    }
+                ],
+            }
+
+        plugin.qb = FakeQB()  # type: ignore[assignment]
+        plugin.xunlei = FakeXunlei()  # type: ignore[assignment]
+        qas.search_pansou_by_types = _fake_pansou_types  # type: ignore[attr-defined]
+
+        # 1. 点击「🧲 磁力下载」按钮 → 留在固定话题内返回磁力 + 其他网盘参考卡片
+        await router.dispatch_card_action(
+            CardActionEvent(
+                action_id="media.search_magnet",
+                operator_open_id="ou_owner",
+                chat_id="oc_group_1",
+                open_message_id="om_quark_empty",
+                value={"action": "media.search_magnet", "query": "两京十五日", "hint_category": "电视剧"},
+            )
+        )
+        await asyncio.gather(*list(plugin._bg_tasks))
+        mag_sent = feishu.sent_cards[-1]
+        assert mag_sent["root_id"] == "om_topic_fixed"
+        assert mag_sent["reply_to_message_id"] == "om_quark_empty"
+        mag_card = mag_sent["card"]
+        assert "两京十五日 4K 全26集 36.5GB" in str(mag_card)
+        assert "百度网盘" in str(mag_card)
+
+        pick_btn = next(
+            a
+            for el in mag_card["elements"]
+            if el.get("tag") == "action"
+            for a in el.get("actions", [])
+            if a.get("value", {}).get("action") == "media.select_magnet"
+        )
+
+        # 2. 点击「下载 1」 → 原地更新为双引擎确认卡片（⚡ 迅雷主 + 🧲 qB 备）
+        sel_res = await router.dispatch_card_action(
+            CardActionEvent(
+                action_id="media.select_magnet",
+                operator_open_id="ou_owner",
+                chat_id="oc_group_1",
+                open_message_id="om_mag_card",
+                value=pick_btn["value"],
+            )
+        )
+        assert sel_res.updated_card is not None
+        assert "/video/电视剧/两京十五日" in str(sel_res.updated_card)
+
+        xl_confirm_btn = next(
+            a
+            for el in sel_res.updated_card["elements"]
+            if el.get("tag") == "action"
+            for a in el.get("actions", [])
+            if a.get("value", {}).get("action") == "media.confirm_magnet"
+            and a.get("value", {}).get("engine") == "xunlei"
+            and a.get("value", {}).get("category") == "电视剧"
+        )
+        qb_confirm_btn = next(
+            a
+            for el in sel_res.updated_card["elements"]
+            if el.get("tag") == "action"
+            for a in el.get("actions", [])
+            if a.get("value", {}).get("action") == "media.confirm_magnet"
+            and a.get("value", {}).get("engine") == "qb"
+            and a.get("value", {}).get("category") == "电视剧"
+        )
+        assert xl_confirm_btn["type"] == "primary"
+
+        # 3a. 迅雷尚未扫码时点击 ⚡ 迅雷 → 返回友好提示并提供一键「🧲 改用 qBittorrent 下载」按钮
+        await router.dispatch_card_action(
+            CardActionEvent(
+                action_id="media.confirm_magnet",
+                operator_open_id="ou_owner",
+                chat_id="oc_group_1",
+                open_message_id="om_mag_card",
+                value=xl_confirm_btn["value"],
+            )
+        )
+        await asyncio.gather(*list(plugin._bg_tasks))
+        err_card = feishu.updated_cards[-1]["card"]
+        assert "尚未扫码登录" in str(err_card)
+        assert "改用 qBittorrent 下载" in str(err_card)
+
+        # 3b. 点击 🧲 qB 备用按钮 → 推送到 qBittorrent
+        await router.dispatch_card_action(
+            CardActionEvent(
+                action_id="media.confirm_magnet",
+                operator_open_id="ou_owner",
+                chat_id="oc_group_1",
+                open_message_id="om_mag_card",
+                value=qb_confirm_btn["value"],
+            )
+        )
+        await asyncio.gather(*list(plugin._bg_tasks))
+        assert len(added_magnets) == 1
+        assert added_magnets[0]["save_path"] == "/video/电视剧/两京十五日"
+        assert "已开始下载" in feishu.updated_cards[-1]["card"]["header"]["title"]["content"]
+
+        # 3c. 迅雷扫码登录后点击 ⚡ 迅雷 → 推送到迅雷
+        xl_logged_in["ok"] = True
+        await router.dispatch_card_action(
+            CardActionEvent(
+                action_id="media.confirm_magnet",
+                operator_open_id="ou_owner",
+                chat_id="oc_group_1",
+                open_message_id="om_mag_card",
+                value=xl_confirm_btn["value"],
+            )
+        )
+        await asyncio.gather(*list(plugin._bg_tasks))
+        assert len(added_xunlei) == 1
+        assert added_xunlei[0]["save_path"] == "/video/电视剧/两京十五日"
+        assert "NAS 迅雷" in str(feishu.updated_cards[-1]["card"])
+
+        # 4. 直接发送磁力链 & 电驴 ed2k 链 & 发送「下载」查双引擎统一进度
+        await router.dispatch_message(
+            IncomingMessage(
+                message_id="m_mag_direct",
+                chat_id="oc_group_1",
+                chat_type="group",
+                sender_open_id="ou_owner",
+                text="沙丘2 magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98",
+                root_id="om_topic_fixed",
+            )
+        )
+        assert "确认下载：《沙丘2》" in feishu.sent_cards[-1]["card"]["header"]["title"]["content"]
+
+        await router.dispatch_message(
+            IncomingMessage(
+                message_id="m_ed2k_direct",
+                chat_id="oc_group_1",
+                chat_type="group",
+                sender_open_id="ou_owner",
+                text="ed2k://|file|流浪地球2.4K.mp4|1234567890|ABCDEF0123456789ABCDEF0123456789|/",
+                root_id="om_topic_fixed",
+            )
+        )
+        ed2k_card = feishu.sent_cards[-1]["card"]
+        assert "电驴 ed2k" in str(ed2k_card)
+        assert "qBittorrent 备用" not in str(ed2k_card)
+
+        await router.dispatch_message(
+            IncomingMessage(
+                message_id="m_dl_status",
+                chat_id="oc_group_1",
+                chat_type="group",
+                sender_open_id="ou_owner",
+                text="下载",
+                root_id="om_topic_fixed",
+            )
+        )
+        status_str = str(feishu.sent_cards[-1]["card"])
+        assert "VIP7" in status_str
+        assert "88.0%" in status_str
+        assert "42.5%" in status_str
+        assert "11.9 MB/s" in status_str
 
     asyncio.run(_run())

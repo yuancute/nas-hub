@@ -4,7 +4,7 @@ from typing import Any
 
 from app.core.cards import action_row, build_card, build_notify_card, button, hr_block, link_button, md_block, note_block
 from app.core.models import NotifyPayload
-from app.plugins.media.ranker import RankedSource
+from app.plugins.media.ranker import RankedMagnet, RankedSource
 from app.plugins.media.trending import CATEGORY_META, TrendingItem
 
 CATEGORY_ICONS = {
@@ -13,6 +13,18 @@ CATEGORY_ICONS = {
     "电影": "🎬",
     "综艺": "🎤",
     "儿童": "🧸",
+}
+
+CLOUD_TYPE_LABELS = {
+    "uc": "UC网盘",
+    "baidu": "百度网盘",
+    "115": "115网盘",
+    "tianyi": "天翼云盘",
+    "xunlei": "迅雷云盘",
+    "123": "123云盘",
+    "aliyun": "阿里云盘",
+    "mobile": "移动云盘",
+    "pikpak": "PikPak",
 }
 
 
@@ -37,8 +49,8 @@ def build_trending_card(
 ) -> dict[str, Any]:
     """
     构建紧凑高可读性的影视上新推荐卡片：
-    每个分类采用「全宽 Markdown 片单」+「分类下方一排紧凑编号搜源按钮」，
-    彻底避免按钮挤占片单正文行，同时清晰展示评分与最新集数。
+    每个分类采用「全宽 Markdown 片单」+「单行超短序号搜源按钮（搜 1 ~ 搜 5）」，
+    配合 action layout=flow，确保手机端窄屏 5 个按钮横向排在一行内不折成 5 行。
     """
     elements: list[dict[str, Any]] = []
     total_count = sum(len(v) for v in digest.values())
@@ -71,7 +83,7 @@ def build_trending_card(
 
                 search_buttons.append(
                     button(
-                        f"🔍 {idx}.{_short_btn_title(item.title, 6)}",
+                        f"搜 {idx}",
                         {
                             "action": "media.search",
                             "query": item.title,
@@ -84,24 +96,26 @@ def build_trending_card(
                 )
 
             elements.append(md_block("\n".join(lines)))
-            # 每行最多 5 个紧凑按钮，正好对齐单分类 Top 5
+            # 超短按钮 + flow 布局：手机端 5 个按钮横排在一行，不再堆叠成 5 行
             for start in range(0, len(search_buttons), 5):
-                elements.append(action_row(search_buttons[start : start + 5]))
+                elements.append(action_row(search_buttons[start : start + 5], layout="flow"))
 
     elements.append(hr_block())
     elements.append(
         action_row(
             [
-                button("📺 热播新剧", {"action": "media.trending", "category": "tv"}),
-                button("🌸 热门新番", {"action": "media.trending", "category": "anime"}),
-                button("🎬 热门新片", {"action": "media.trending", "category": "movie"}),
-                button("📋 我的追更", {"action": "media.tasks"}),
-            ]
+                button("📺 新剧", {"action": "media.trending", "category": "tv"}),
+                button("🌸 新番", {"action": "media.trending", "category": "anime"}),
+                button("🎬 新片", {"action": "media.trending", "category": "movie"}),
+                button("📋 追更", {"action": "media.tasks"}),
+                button("📥 下载", {"action": "media.bt_tasks"}),
+            ],
+            layout="flow",
         )
     )
-    footer = "数据源：豆瓣全平台实时热播榜 · 点击片单下方按钮即可直接搜夸克源追更"
+    footer = "数据源：豆瓣全平台实时热播榜 · 点下方序号按钮直接搜源（都在当前话题内回复）"
     if is_scheduled:
-        footer = "每日精选上新（已自动过滤近期推过的片单） · 点击片单下方按钮一键追更"
+        footer = "每日精选上新（已自动过滤近期推过的片单） · 点下方序号按钮一键搜源"
     elements.append(note_block(footer))
 
     if is_scheduled:
@@ -145,6 +159,11 @@ def build_search_results_card(
     }
     if session_token:
         deep_btn_payload["prev_token"] = session_token
+    magnet_btn_payload: dict[str, Any] = {
+        "action": "media.search_magnet",
+        "query": query,
+        "hint_category": hint_category,
+    }
 
     if not sources:
         reason_lines = [f"没有找到 **《{query}》** 的可用有效夸克分享源。"]
@@ -163,16 +182,21 @@ def build_search_results_card(
             )
         if expanded_queries:
             reason_lines.append(f"• 已自动扩词补搜：`{'` / `'.join(expanded_queries)}`")
-        reason_lines.append("• 建议：点击下方 **深度重搜** 继续向后翻池探测，换更简短的片名（如去掉季数/副标题），或直接把夸克分享链接转发给我。")
+        reason_lines.append("• 建议：点 **🧲 磁力下载** 用 NAS 内置 qBittorrent 离线直下（不惧网盘和谐），或点 **深度重搜** 继续向后翻池，也可以直接把夸克/磁力链接发给我。")
 
         elements.append(md_block("\n".join(reason_lines)))
         elements.append(
             action_row(
                 [
                     button(
+                        "🧲 磁力下载",
+                        magnet_btn_payload,
+                        btn_type="primary",
+                    ),
+                    button(
                         "🔎 继续深度重搜" if is_deep else "🔎 深度重搜",
                         deep_btn_payload,
-                        btn_type="primary",
+                        btn_type="default",
                     ),
                 ]
             )
@@ -229,8 +253,12 @@ def build_search_results_card(
         action_row(
             [
                 button(
-                    "🔎 继续深度翻找更多源" if is_deep else "🔎 深度搜更多源",
+                    "🔎 继续深度翻找" if is_deep else "🔎 深度搜更多源",
                     deep_btn_payload,
+                ),
+                button(
+                    "🧲 搜磁力下载",
+                    magnet_btn_payload,
                 ),
             ]
         )
@@ -523,3 +551,336 @@ def build_media_notify_card(payload: NotifyPayload) -> dict[str, Any]:
         actions.append(button("📋 查看追更列表", {"action": "media.tasks"}))
 
     return build_notify_card(payload, actions=actions or None)
+
+
+def build_magnet_results_card(
+    query: str,
+    magnets: list[RankedMagnet],
+    session_token: str,
+    *,
+    other_clouds: dict[str, list[dict[str, Any]]] | None = None,
+    hint_category: str = "",
+) -> dict[str, Any]:
+    """构建磁力/BT 候选卡片（夸克无源时的兜底下载，同时附带其他网盘参考链接）。"""
+    elements: list[dict[str, Any]] = []
+    cloud_lines: list[str] = []
+    if other_clouds:
+        for ctype in ("uc", "baidu", "115", "tianyi", "xunlei", "123", "aliyun", "mobile", "pikpak"):
+            items = other_clouds.get(ctype) or []
+            if not items:
+                continue
+            label = CLOUD_TYPE_LABELS.get(ctype, ctype)
+            top_item = items[0]
+            top_url = str(top_item.get("url") or "").strip()
+            top_title = str(top_item.get("title") or label)[:28]
+            if top_url.startswith(("http://", "https://")):
+                cloud_lines.append(f"• **{label}**（{len(items)}条）：[{top_title}]({top_url})")
+            else:
+                cloud_lines.append(f"• **{label}**（{len(items)}条）")
+
+    if not magnets:
+        lines = [f"暂未在 PanSou 检索到 **《{query}》** 的可用磁力/BT 种子。"]
+        if cloud_lines:
+            lines.append("\n**☁️ 其他网盘兜底候选（可手动点开转存到 OpenList 对应网盘）**：")
+            lines.extend(cloud_lines[:5])
+        lines.append("\n• 也可以直接把外面找到的 `magnet:?xt=...` 磁力链或夸克链接发给我，我帮你直接推送到 NAS 下载。")
+        elements.append(md_block("\n".join(lines)))
+        elements.append(
+            action_row(
+                [
+                    button(
+                        "🔎 回到夸克深度搜",
+                        {"action": "media.search", "query": query, "deep": True, "hint_category": hint_category},
+                    ),
+                    button("📥 查看下载进度", {"action": "media.bt_tasks"}),
+                ]
+            )
+        )
+        return build_card(title=f"🧲 未找到《{query}》磁力源", elements=elements, template="grey")
+
+    lines = [f"已从 PanSou 检索到 **{len(magnets)}** 个磁力/BT 源（支持 **⚡ 迅雷会员高速下载** 或 **🧲 qBittorrent 备用**，直落 `/video`）："]
+    pick_buttons: list[dict[str, Any]] = []
+    for idx, mag in enumerate(magnets):
+        display_name = mag.title[:58]
+        bits: list[str] = []
+        if mag.size_hint:
+            bits.append(f"💾 `{mag.size_hint}`")
+        if mag.tags:
+            bits.append(" ".join(f"`{t}`" for t in mag.tags[:4]))
+        if mag.source_from:
+            bits.append(mag.source_from)
+        if mag.datetime:
+            bits.append(mag.datetime[:10])
+        meta_line = " · ".join(bits) if bits else f"hash `{mag.info_hash[:8]}`"
+        lines.append(f"\n**{idx + 1}.** **{display_name}**\n<font color='grey'>{meta_line}</font>")
+        pick_buttons.append(
+            button(
+                f"下载 {idx + 1}",
+                {
+                    "action": "media.select_magnet",
+                    "token": session_token,
+                    "index": idx,
+                },
+                btn_type="primary" if idx == 0 else "default",
+            )
+        )
+
+    if cloud_lines:
+        lines.append("\n**☁️ 其他网盘参考**：")
+        lines.extend(cloud_lines[:4])
+
+    elements.append(md_block("\n".join(lines)))
+    elements.append(action_row(pick_buttons, layout="flow"))
+    elements.append(hr_block())
+    elements.append(
+        action_row(
+            [
+                button("📥 查看下载进度", {"action": "media.bt_tasks"}),
+                button(
+                    "🔎 切回夸克搜源",
+                    {"action": "media.search", "query": query, "deep": True, "hint_category": hint_category},
+                ),
+            ],
+            layout="flow",
+        )
+    )
+    elements.append(note_block("点击「下载 1~5」后可选 ⚡ 迅雷（主）或 🧲 qB（备）及分类目录，直接落盘 NAS /video"))
+    return build_card(title=f"🧲 《{query}》磁力/BT 源", elements=elements, template="purple")
+
+
+def build_confirm_magnet_card(
+    *,
+    taskname: str,
+    magnet_title: str,
+    info_hash: str,
+    recommended_category: str,
+    categories: list[str],
+    session_token: str,
+    save_root: str = "/video",
+    is_ed2k: bool = False,
+) -> dict[str, Any]:
+    """构建确认离线下载卡片：默认 ⚡ 迅雷高速下载（主）+ 🧲 qBittorrent（备）双引擎可选。"""
+    target_path = f"{save_root.rstrip('/')}/{recommended_category}/{taskname}"
+    if is_ed2k:
+        source_line = "**链接类型**：电驴 ed2k（仅支持 NAS 迅雷加速下载）"
+    elif info_hash:
+        source_line = f"**磁力特征**：`btih:{info_hash[:16]}…`"
+    else:
+        source_line = "**磁力来源**：直接磁力链接"
+
+    lines = [
+        f"**资源名称**：{magnet_title[:90]}",
+        f"**推荐归档目录**：`{target_path}`",
+        source_line,
+        f"\n**⚡ 方式一：迅雷高速下载（主推 · 吃会员加速，推荐分类：{recommended_category}）**",
+    ]
+    xunlei_buttons = [
+        button(
+            f"⚡ {cat}",
+            {
+                "action": "media.confirm_magnet",
+                "token": session_token,
+                "category": cat,
+                "engine": "xunlei",
+            },
+            btn_type="primary" if cat == recommended_category else "default",
+        )
+        for cat in categories[:5]
+    ]
+
+    elements: list[dict[str, Any]] = [
+        md_block("\n".join(lines)),
+        action_row(xunlei_buttons, layout="flow"),
+    ]
+
+    if not is_ed2k:
+        qb_buttons = [
+            button(
+                f"🧲 {cat}",
+                {
+                    "action": "media.confirm_magnet",
+                    "token": session_token,
+                    "category": cat,
+                    "engine": "qb",
+                },
+                btn_type="default",
+            )
+            for cat in categories[:5]
+        ]
+        elements.append(md_block("**🧲 方式二：qBittorrent 备用（纯 P2P 免会员）**"))
+        elements.append(action_row(qb_buttons, layout="flow"))
+
+    elements.append(
+        note_block("下载完成后文件直接落盘到 NAS /video 对应分类目录，StationOS 影院自动刮削可见")
+    )
+    return build_card(title=f"⚡ 确认下载：《{taskname}》", elements=elements, template="purple")
+
+
+def build_magnet_pushed_card(
+    *,
+    taskname: str,
+    save_path: str,
+    magnet_title: str,
+    engine: str = "xunlei",
+    error: str = "",
+    fallback_token: str = "",
+    fallback_category: str = "",
+    allow_qb_fallback: bool = True,
+) -> dict[str, Any]:
+    engine_label = "NAS 迅雷（会员高速）" if engine == "xunlei" else "NAS qBittorrent"
+    engine_icon = "⚡" if engine == "xunlei" else "🧲"
+    if error:
+        actions: list[dict[str, Any]] = []
+        if engine == "xunlei" and fallback_token and allow_qb_fallback:
+            actions.append(
+                button(
+                    "🧲 改用 qBittorrent 下载",
+                    {
+                        "action": "media.confirm_magnet",
+                        "token": fallback_token,
+                        "category": fallback_category or "电视剧",
+                        "engine": "qb",
+                    },
+                    btn_type="primary",
+                )
+            )
+        elif engine == "qb" and fallback_token:
+            actions.append(
+                button(
+                    "⚡ 改用迅雷下载",
+                    {
+                        "action": "media.confirm_magnet",
+                        "token": fallback_token,
+                        "category": fallback_category or "电视剧",
+                        "engine": "xunlei",
+                    },
+                    btn_type="primary",
+                )
+            )
+        actions.append(button("📥 查看下载列表", {"action": "media.bt_tasks"}))
+        return build_card(
+            title=f"❌ 《{taskname}》{engine_label}推送失败",
+            elements=[
+                md_block(f"**目标目录**：`{save_path}`\n**错误信息**：{error}"),
+                action_row(actions, layout="flow"),
+            ],
+            template="red",
+        )
+    content = (
+        f"**引擎**：{engine_icon} {engine_label}\n"
+        f"**状态**：✅ 已提交离线下载\n"
+        f"**资源**：{magnet_title[:80]}\n"
+        f"**落盘目录**：`{save_path}`"
+    )
+    return build_card(
+        title=f"{engine_icon} 《{taskname}》已开始下载",
+        elements=[
+            md_block(content),
+            action_row(
+                [
+                    button("📥 查看下载进度", {"action": "media.bt_tasks"}, btn_type="primary"),
+                    button("📋 我的夸克追更", {"action": "media.tasks"}),
+                ],
+                layout="flow",
+            ),
+            note_block("可随时发送「下载」或点上方按钮查看迅雷 & qB 实时进度"),
+        ],
+        template="green",
+    )
+
+
+def build_bt_tasks_card(
+    torrents: list[dict[str, Any]],
+    *,
+    xunlei_tasks: list[dict[str, Any]] | None = None,
+    xunlei_meta: dict[str, Any] | None = None,
+    xunlei_error: str = "",
+    error: str = "",
+) -> dict[str, Any]:
+    """构建统一离线下载进度卡片（同时展示 ⚡ NAS 迅雷 与 🧲 qBittorrent 任务）。"""
+    xl_list = list(xunlei_tasks or [])
+    qb_list = list(torrents or [])
+    meta = xunlei_meta or {}
+    total = len(xl_list) + len(qb_list)
+
+    if error and xunlei_error and total == 0:
+        return build_card(
+            title="📥 NAS 离线下载进度",
+            elements=[
+                md_block(f"❌ 迅雷读取失败：{xunlei_error}\n❌ qBittorrent 读取失败：{error}"),
+                action_row([button("🔄 重试刷新", {"action": "media.bt_tasks"})], layout="flow"),
+            ],
+            template="red",
+        )
+
+    sections: list[str] = []
+
+    # 1. 迅雷区域
+    xl_header = "**⚡ NAS 迅雷**"
+    if meta.get("logged_in"):
+        vip_badge = f" · 👑 VIP{meta.get('vip_level', '')}" if meta.get("is_vip") else ""
+        xl_header = f"**⚡ NAS 迅雷**（{meta.get('username') or '已登录'}{vip_badge}）"
+    if xunlei_error:
+        sections.append(f"{xl_header}\n<font color='grey'>⚠️ {xunlei_error}</font>")
+    elif meta and not meta.get("logged_in"):
+        hint = meta.get("webui_hint") or "http://192.168.31.24:2345"
+        sections.append(
+            f"{xl_header}\n<font color='grey'>未扫码登录，浏览器打开 {hint} 用手机迅雷扫码即可启用会员高速下载</font>"
+        )
+    elif xl_list:
+        xl_lines = [xl_header]
+        for idx, t in enumerate(xl_list[:8], start=1):
+            name = str(t.get("name") or "未命名任务")[:44]
+            pct = float(t.get("progress_pct", 0.0))
+            state_label = str(t.get("state_label") or "")
+            size_str = str(t.get("size_str") or "0 B")
+            speed_str = str(t.get("dlspeed_str") or "")
+            speed_part = f" · {speed_str}" if speed_str and pct < 100 else ""
+            xl_lines.append(f"**{idx}. {name}**\n{state_label} · **{pct:.1f}%** · {size_str}{speed_part}")
+        sections.append("\n".join(xl_lines))
+    else:
+        sections.append(f"{xl_header}\n<font color='grey'>暂无下载任务</font>")
+
+    # 2. qBittorrent 区域
+    qb_header = "**🧲 qBittorrent（备用）**"
+    if error:
+        sections.append(f"{qb_header}\n<font color='grey'>⚠️ {error}</font>")
+    elif qb_list:
+        qb_lines = [qb_header]
+        for idx, t in enumerate(qb_list[:8], start=1):
+            name = str(t.get("name") or "解析中…")[:44]
+            pct = float(t.get("progress_pct", 0.0))
+            state_label = str(t.get("state_label") or "")
+            size_str = str(t.get("size_str") or "0 B")
+            speed_str = str(t.get("dlspeed_str") or "0 B/s")
+            eta_str = str(t.get("eta_str") or "∞")
+            save_path = str(t.get("save_path") or "")
+            speed_part = f" · ⚡ {speed_str} · 剩余 {eta_str}" if pct < 100 and t.get("dlspeed", 0) > 0 else ""
+            qb_lines.append(
+                f"**{idx}. {name}**\n"
+                f"{state_label} · **{pct:.1f}%** · {size_str}{speed_part}\n"
+                f"<font color='grey'>目录：`{save_path}`</font>"
+            )
+        sections.append("\n".join(qb_lines))
+    else:
+        sections.append(f"{qb_header}\n<font color='grey'>暂无下载任务</font>")
+
+    if total == 0:
+        sections.append("搜片无夸克源时点「🧲 磁力下载」，或直接发送 `磁力 片名` / `magnet:?xt=...` / `ed2k://...` 即可推送下载。")
+
+    return build_card(
+        title=f"📥 NAS 离线下载进度（{total}）",
+        elements=[
+            md_block("\n\n".join(sections)),
+            action_row(
+                [
+                    button("🔄 刷新进度", {"action": "media.bt_tasks"}, btn_type="primary"),
+                    button("📋 夸克追更", {"action": "media.tasks"}),
+                ],
+                layout="flow",
+            ),
+            note_block("迅雷面板：http://192.168.31.24:2345 · qB 面板：http://192.168.31.24:8085"),
+        ],
+        template="purple" if total > 0 else "blue",
+    )
+
