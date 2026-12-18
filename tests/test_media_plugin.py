@@ -989,8 +989,15 @@ def test_magnet_fallback_search_confirm_and_bt_progress_flow(tmp_path: Path) -> 
                 ],
             }
 
+        async def _fake_cloud_prober(other_clouds: dict[str, list[dict[str, Any]]], query: str) -> dict[str, list[dict[str, Any]]]:
+            out: dict[str, list[dict[str, Any]]] = {}
+            for k, items in other_clouds.items():
+                out[k] = [{**it, "verified": k in {"baidu", "uc", "115", "aliyun"}} for it in items]
+            return out
+
         plugin.qb = FakeQB()  # type: ignore[assignment]
         plugin.xunlei = FakeXunlei()  # type: ignore[assignment]
+        plugin.cloud_prober = _fake_cloud_prober
         qas.search_pansou_by_types = _fake_pansou_types  # type: ignore[attr-defined]
 
         # 1. 点击「🧲 磁力下载」按钮 → 留在固定话题内返回磁力 + 其他网盘参考卡片

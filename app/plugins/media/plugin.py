@@ -49,6 +49,7 @@ from app.plugins.media.ranker import (
     rescore_verified_source,
     strip_trailing_season_tag,
 )
+from app.plugins.media.cloud_probe import verify_other_cloud_links
 from app.plugins.media.trending import TrendingItem, TrendingService
 from app.plugins.media.xunlei_client import XunleiClient, XunleiClientError
 from app.storage import HubStorage
@@ -201,6 +202,7 @@ class MediaPlugin:
         trending: TrendingService | None = None,
         qb: QBittorrentClient | None = None,
         xunlei: XunleiClient | None = None,
+        cloud_prober: Any = None,
         deep_catchup_delay: float = 2.5,
     ) -> None:
         self.settings = settings
@@ -210,6 +212,7 @@ class MediaPlugin:
         self.trending = trending or TrendingService()
         self.qb = qb or QBittorrentClient(settings)
         self.xunlei = xunlei or XunleiClient(settings)
+        self.cloud_prober = cloud_prober or verify_other_cloud_links
         self.deep_catchup_delay = deep_catchup_delay
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
@@ -899,14 +902,23 @@ class MediaPlugin:
         raw_magnets = list(merged.get("magnet") or [])
         magnets = rank_magnet_results(raw_magnets, query=query, limit=5)
 
-        # 若主词未命中磁力，自动按扩词（去季号/补 4K）再兜底搜一次
+        # 若缓存中无磁力，强制触发一次 PanSou 实时刷新 + 扩词兜底
+        if not magnets:
+            refreshed = await self.qas.search_pansou_by_types(query, cloud_types=target_types, refresh=True)
+            for k, items in refreshed.items():
+                if items:
+                    merged.setdefault(k, []).extend(items)
+            raw_magnets.extend(refreshed.get("magnet") or [])
+            magnets = rank_magnet_results(raw_magnets, query=query, limit=5)
+
         if not magnets:
             for eq in expand_search_queries(query, hint_category=hint_category)[:2]:
                 extra = await self.qas.search_pansou_by_types(eq, cloud_types=["magnet"], refresh=False)
                 raw_magnets.extend(extra.get("magnet") or [])
             magnets = rank_magnet_results(raw_magnets, query=query, limit=5)
 
-        other_clouds = {k: v for k, v in merged.items() if k != "magnet" and v}
+        raw_other_clouds = {k: v for k, v in merged.items() if k != "magnet" and v}
+        other_clouds = await self.cloud_prober(raw_other_clouds, query)
         token = self.storage.create_session(
             plugin=self.name,
             payload={

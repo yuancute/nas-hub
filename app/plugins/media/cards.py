@@ -563,27 +563,38 @@ def build_magnet_results_card(
 ) -> dict[str, Any]:
     """构建磁力/BT 候选卡片（夸克无源时的兜底下载，同时附带其他网盘参考链接）。"""
     elements: list[dict[str, Any]] = []
-    cloud_lines: list[str] = []
+    verified_cloud_lines: list[str] = []
+    unverified_cloud_lines: list[str] = []
     if other_clouds:
-        for ctype in ("uc", "baidu", "115", "tianyi", "xunlei", "123", "aliyun", "mobile", "pikpak"):
+        for ctype in ("baidu", "uc", "115", "aliyun", "xunlei", "tianyi", "123", "mobile", "pikpak"):
             items = other_clouds.get(ctype) or []
             if not items:
                 continue
             label = CLOUD_TYPE_LABELS.get(ctype, ctype)
-            top_item = items[0]
-            top_url = str(top_item.get("url") or "").strip()
-            top_title = str(top_item.get("title") or label)[:28]
-            if top_url.startswith(("http://", "https://")):
-                cloud_lines.append(f"• **{label}**（{len(items)}条）：[{top_title}]({top_url})")
-            else:
-                cloud_lines.append(f"• **{label}**（{len(items)}条）")
+            for top_item in items[:2]:
+                top_url = str(top_item.get("url") or "").strip()
+                top_title = str(top_item.get("title") or top_item.get("note") or label)[:30]
+                dt_raw = str(top_item.get("datetime") or "").strip()
+                date_badge = f" `{dt_raw[5:10]}`" if len(dt_raw) >= 10 and not dt_raw.startswith("0001-") else ""
+                is_verified = bool(top_item.get("verified"))
+                status_tag = "✅ 有效" if is_verified else "未验活"
+                if top_url.startswith(("http://", "https://")):
+                    line = f"• **{label}**（{status_tag}{date_badge}）：[{top_title}]({top_url})"
+                else:
+                    line = f"• **{label}**（{status_tag}{date_badge}）"
+                if is_verified:
+                    verified_cloud_lines.append(line)
+                else:
+                    unverified_cloud_lines.append(line)
+                    break  # 未验活网盘仅展示最新 1 条，避免干扰
+    cloud_lines = verified_cloud_lines + unverified_cloud_lines
 
     if not magnets:
-        lines = [f"暂未在 PanSou 检索到 **《{query}》** 的可用磁力/BT 种子。"]
+        lines = [f"暂未在 PanSou 检索到 **《{query}》** 的可用磁力/BT 种子（新热版权剧常仅首发在网盘，磁力相对滞后）。"]
         if cloud_lines:
-            lines.append("\n**☁️ 其他网盘兜底候选（可手动点开转存到 OpenList 对应网盘）**：")
-            lines.extend(cloud_lines[:5])
-        lines.append("\n• 也可以直接把外面找到的 `magnet:?xt=...` 磁力链或夸克链接发给我，我帮你直接推送到 NAS 下载。")
+            lines.append("\n**☁️ 其他网盘兜底候选（按最新时间倒序，百度/UC/115/阿里已实测验活）**：")
+            lines.extend(cloud_lines[:6])
+        lines.append("\n• 也可以直接把外面找到的 `magnet:?xt=...` / `ed2k://...` 或夸克链接发给我，我直接帮你推送 NAS 下载。")
         elements.append(md_block("\n".join(lines)))
         elements.append(
             action_row(
@@ -593,7 +604,8 @@ def build_magnet_results_card(
                         {"action": "media.search", "query": query, "deep": True, "hint_category": hint_category},
                     ),
                     button("📥 查看下载进度", {"action": "media.bt_tasks"}),
-                ]
+                ],
+                layout="flow",
             )
         )
         return build_card(title=f"🧲 未找到《{query}》磁力源", elements=elements, template="grey")
