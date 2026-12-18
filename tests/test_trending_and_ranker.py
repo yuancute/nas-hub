@@ -2,9 +2,13 @@ from __future__ import annotations
 
 from app.plugins.media.ranker import (
     clean_media_title,
+    extract_episode_number,
     extract_quark_link,
+    extract_season_folder_number,
     guess_media_category,
     rank_search_results,
+    sanitize_path_name,
+    strip_trailing_season_tag,
 )
 from app.plugins.media.trending import parse_douban_collection_items
 
@@ -91,3 +95,30 @@ def test_clean_title_and_category_guess() -> None:
     assert guess_media_category("愚者之夜 2026 新番动画") == "动漫"
     assert guess_media_category("沙丘2 4K原盘 REMUX 电影") == "电影"
     assert guess_media_category("庆余年 第二季 全36集") == "电视剧"
+
+
+def test_extract_episode_number_edge_cases() -> None:
+    assert extract_episode_number("01 4K.mkv") == 1
+    assert extract_episode_number("02(1).mp4") == 2
+    assert extract_episode_number("05. 4K(1).mp4") == 5
+    assert extract_episode_number("13.4k.mp4") == 13
+    assert extract_episode_number("20.mkv") == 20
+    assert extract_episode_number("S01E20 4K.mp4") == 20
+    assert extract_episode_number("剑来.2024.01.1080p.mkv") == 1
+    assert extract_episode_number("第一集.mp4") == 1
+    assert extract_episode_number("第二十三话.mkv") == 23
+    assert extract_episode_number("剑来.12.5.mkv") == 0
+    assert extract_episode_number("庆余年2 宣传片.mp4") == 0
+
+
+def test_season_folder_and_path_sanitization() -> None:
+    assert sanitize_path_name('Re:从零 / 异世界?* "test".') == "Re 从零 异世界 test"
+    assert clean_media_title("《Re:从零开始的异世界生活》") == "Re 从零开始的异世界生活"
+    assert extract_season_folder_number("S1") == 1
+    assert extract_season_folder_number("Season 02") == 2
+    assert extract_season_folder_number("第二季") == 2
+    assert extract_season_folder_number("S01-S02") is None
+    assert extract_season_folder_number("第1-2季") is None
+    assert strip_trailing_season_tag("剑来 第二季") == "剑来"
+    assert strip_trailing_season_tag("剑来 S02") == "剑来"
+    assert strip_trailing_season_tag("剑来") == "剑来"

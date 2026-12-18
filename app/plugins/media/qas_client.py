@@ -7,8 +7,25 @@ from typing import Any
 import httpx
 
 from app.config import Settings
+from app.plugins.media.ranker import sanitize_path_name
 
 logger = logging.getLogger(__name__)
+
+
+EPISODIC_CATEGORIES = {"电视剧", "动漫", "儿童"}
+BUILTIN_AUTO_PRESETS = {"$TV_AUTO", "$VARIETY_AUTO", "$MOVIE_AUTO"}
+
+
+def default_preset_for_category(category: str) -> tuple[str, str, str]:
+    """根据影视分类返回对应的 QAS 内置智能重命名预设 (pattern, replace, label)。"""
+    clean_cat = (category or "").strip("/")
+    if clean_cat in EPISODIC_CATEGORIES:
+        return "$TV_AUTO", "", "剧集智能重命名 ($TV_AUTO)"
+    if clean_cat == "综艺":
+        return "$VARIETY_AUTO", "", "综艺智能重命名 ($VARIETY_AUTO)"
+    if clean_cat == "电影":
+        return "$MOVIE_AUTO", "", "电影与字幕重命名 ($MOVIE_AUTO)"
+    return "$MEDIA_KEEP", "", "保留原名 ($MEDIA_KEEP)"
 
 
 def compute_qas_token(username: str, password: str) -> str:
@@ -108,12 +125,21 @@ class QASClient:
             logger.warning("直连 PanSou 搜索失败: %s", exc)
             return []
 
+    @staticmethod
+    def build_subdir_shareurl(shareurl: str, dir_fid: str) -> str:
+        """构造夸克子目录分享链接供 /get_share_detail 下钻读取真实文件列表。"""
+        base = (shareurl or "").split("#", 1)[0]
+        return f"{base}#/list/share/{dir_fid}-dir"
+
     async def get_share_detail(
         self,
         shareurl: str,
         task: dict[str, Any] | None = None,
+        stoken: str = "",
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"shareurl": shareurl}
+        if stoken:
+            payload["stoken"] = stoken
         if task is not None:
             payload["task"] = task
         async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
@@ -156,30 +182,60 @@ class QASClient:
         pattern: str = "",
         replace: str = "",
         default_plugins: dict[str, Any] | None = None,
+        *,
+        organize_seasons: bool | None = None,
+        recursive_rename: bool = True,
+        exclude_extras: bool = True,
     ) -> dict[str, Any]:
-        """构造规范化的 QAS 追更任务对象，自动开启 alist_sync 同步到本地 /video。"""
-        clean_cat = category.strip("/") or "电视剧"
-        clean_name = taskname.strip().replace("/", " ")
-        savepath = f"/{clean_cat}/{clean_name}"
+        """构造规范化的 QAS 追更任务对象，自动启用智能重命名、分季归档、过滤花絮与 alist_sync 本地同步。"""
+        clean_cat = sanitize_path_name(category.strip("/"), fallback="电视剧")
+        clean_name = sanitize_path_name(taskname, fallback="未命名影视")
+        rel_path = f"/{clean_cat}/{clean_name}"
+
+        prefix = self.settings.qas_quark_root_prefix.strip().rstrip("/")
+        if prefix and not prefix.startswith("/"):
+            prefix = f"/{prefix}"
+        savepath = f"{prefix}{rel_path}" if prefix else rel_path
+
+        final_pattern = pattern.strip()
+        final_replace = replace
+        if not final_pattern:
+            final_pattern, final_replace, _ = default_preset_for_category(clean_cat)
+
+        should_organize_seasons = (
+            (clean_cat in EPISODIC_CATEGORIES)
+            if organize_seasons is None
+            else bool(organize_seasons)
+        )
 
         addition: dict[str, Any] = {}
         if isinstance(default_plugins, dict):
             for k, v in default_plugins.items():
                 addition[k] = dict(v) if isinstance(v, dict) else v
+
         alist_cfg = dict(addition.get("alist_sync") or {})
         alist_cfg["enable"] = True
-        alist_cfg.setdefault("save_path", "")
+        alist_cfg["save_path"] = rel_path
+        alist_cfg.setdefault("verify_path", "")
+        alist_cfg.setdefault("full_path_mode", False)
         addition["alist_sync"] = alist_cfg
+
+        strm_cfg = dict(addition.get("alist_strm_gen") or {})
+        strm_cfg["auto_gen"] = False
+        addition["alist_strm_gen"] = strm_cfg
 
         return {
             "taskname": clean_name,
             "shareurl": shareurl,
             "savepath": savepath,
-            "pattern": pattern,
-            "replace": replace,
+            "pattern": final_pattern,
+            "replace": final_replace,
             "enddate": "",
             "emby_id": "",
             "ignore_extension": False,
+            "organize_seasons": should_organize_seasons,
+            "recursive_rename": bool(recursive_rename),
+            "exclude_extras": bool(exclude_extras),
             "runweek": [1, 2, 3, 4, 5, 6, 7],
             "addition": addition,
         }

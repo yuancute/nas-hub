@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     qas_username: str = "admin"
     qas_password: str = "admin123"
     qas_api_token: str = ""
+    qas_quark_root_prefix: str = "/NAS"
     pansou_base_url: str = "http://pansou:8888"
     media_categories: str = "电视剧,动漫,电影,综艺,儿童"
 
