@@ -1,0 +1,29 @@
+services:
+  nas-hub:
+    image: syz789654/nas-hub:latest
+    container_name: nas-hub
+    restart: always
+    ports:
+      - "18000:8000"
+    env_file:
+      - ./.env
+    environment:
+      - TZ=Asia/Shanghai
+      - DATA_DIR=/app/data
+      # 飞书长连接、豆瓣与内网服务全部直连，严禁全局劫持
+      - NO_PROXY=localhost,127.0.0.1,quark-auto-save,pansou,openlist,open.feishu.cn,m.douban.com
+    volumes:
+      - ./data:/app/data
+    networks:
+      - nas-hub-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  nas-hub-net:
+    external: true
+    name: nas-hub-net

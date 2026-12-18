@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+from app.plugins.media.ranker import (
+    clean_media_title,
+    extract_quark_link,
+    guess_media_category,
+    rank_search_results,
+)
+from app.plugins.media.trending import parse_douban_collection_items
+
+
+def test_parse_douban_collection_items() -> None:
+    raw = [
+        {
+            "id": "37069655",
+            "title": "云初令",
+            "year": "2026",
+            "card_subtitle": "2026 / 中国大陆 / 古装 / 虞书欣 张云龙",
+            "episodes_info": "24集全",
+            "rating": {"value": 8.4, "count": 12000},
+            "url": None,
+        },
+        {
+            "id": "37069655",  # duplicate id should be deduped
+            "title": "云初令",
+        },
+        {
+            "id": "36449466",
+            "title": "此刻的生活",
+            "year": "2026",
+            "rating": {"value": 0, "count": 0},
+        },
+    ]
+    items = parse_douban_collection_items(raw, category="tv")
+    assert len(items) == 2
+    assert items[0].item_key == "douban:37069655"
+    assert items[0].rating == 8.4
+    assert items[0].url == "https://movie.douban.com/subject/37069655/"
+    assert items[0].nas_category == "电视剧"
+    assert items[1].episodes_info == ""
+
+
+def test_extract_quark_link_with_passcode() -> None:
+    text = "我用夸克网盘分享了「庆余年2」，链接：https://pan.quark.cn/s/abc123DEF456 提取码：k9x2 速存！"
+    url, pwd = extract_quark_link(text)
+    assert url == "https://pan.quark.cn/s/abc123DEF456?pwd=k9x2"
+    assert pwd == "k9x2"
+
+    url2, pwd2 = extract_quark_link("https://pan.quark.cn/s/xyz999?pwd=1234")
+    assert url2 == "https://pan.quark.cn/s/xyz999?pwd=1234"
+    assert pwd2 == "1234"
+
+    assert extract_quark_link("没有链接的普通文本") == ("", "")
+
+
+def test_rank_search_results_prefers_4k_and_dedups() -> None:
+    raw = [
+        {
+            "taskname": "庆余年2 1080P 抢先版 枪版",
+            "shareurl": "https://pan.quark.cn/s/low111",
+            "datetime": "2026-12-17",
+        },
+        {
+            "taskname": "庆余年2 4K 杜比视界 HDR 高码 全集国语",
+            "shareurl": "https://pan.quark.cn/s/best4k",
+            "datetime": "2026-12-16",
+        },
+        {
+            "taskname": "庆余年2 4K 同链接低分副本",
+            "shareurl": "https://pan.quark.cn/s/best4k?entry=other",
+            "datetime": "2026-12-15",
+        },
+        {
+            "taskname": "非夸克百度源应被过滤",
+            "shareurl": "https://pan.baidu.com/s/ignoreme",
+            "datetime": "2026-12-18",
+        },
+    ]
+    ranked = rank_search_results(raw, query="庆余年2", limit=5)
+    assert len(ranked) == 2
+    assert ranked[0].pwd_id == "best4k"
+    assert "4K" in ranked[0].tags
+    assert "杜比" in ranked[0].tags
+    assert ranked[0].score > ranked[1].score
+
+
+def test_clean_title_and_category_guess() -> None:
+    assert clean_media_title("【4K杜比】《庆余年2》全36集国语中字") == "庆余年2"
+    assert clean_media_title("小猪佩奇 1080P 国语全10季") == "小猪佩奇"
+    assert guess_media_category("小猪佩奇 第1-10季") == "儿童"
+    assert guess_media_category("愚者之夜 2026 新番动画") == "动漫"
+    assert guess_media_category("沙丘2 4K原盘 REMUX 电影") == "电影"
+    assert guess_media_category("庆余年 第二季 全36集") == "电视剧"
