@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from app.config import Settings
@@ -28,9 +28,11 @@ from app.plugins.media.ranker import (
     RankedSource,
     analyze_video_files,
     clean_media_title,
+    expand_search_queries,
     extract_quark_link,
     extract_season_folder_number,
     guess_media_category,
+    is_audio_or_book_filename,
     is_unrelated_short_drama,
     is_video_filename,
     matches_query_content,
@@ -77,6 +79,16 @@ class ProbeSummary:
     filtered_dead: int = 0
     filtered_mismatch: int = 0
     probe_error: str = ""
+    probed_pwd_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ShareScanResult:
+    videos: list[str]
+    sub_dirs: list[str]
+    non_video_files: list[str]
+    audio_book_count: int = 0
+    has_unscanned_dirs: bool = False
 
 
 def summarize_qas_output(lines: list[str]) -> list[str]:
@@ -86,6 +98,80 @@ def summarize_qas_output(lines: list[str]) -> list[str]:
     if picked:
         return picked[-8:]
     return lines[-5:]
+
+
+def detect_qas_execution_warning(lines: list[str], *, is_update: bool = False) -> str:
+    """分析 QAS 运行输出，若出现同步失败或新建任务 0 转存则返回可读告警，否则返回空字符串。"""
+    joined = "\n".join(lines)
+    if "获取夸克文件列表失败" in joined:
+        if "没有新的转存任务" in joined:
+            return "未匹配到可转存的视频文件，夸克目录为空导致同步列表读取失败"
+        return "Alist 获取夸克目录列表失败（可稍后刷新或重试同步）"
+    if any(tok in joined for tok in ("❌", "转存失败", "同步失败", "分享已失效", "链接已失效")):
+        return "执行过程中出现异常，请核对下方日志摘要"
+    has_saved = any(tok in joined for tok in ("添加追更", "重命名：", "Alist创建任务成功", "新增"))
+    if not is_update and "没有新的转存任务" in joined and not has_saved:
+        return "本次未匹配到任何可转存的新文件，建议检查原链接内容"
+    return ""
+
+
+def summarize_transfer_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    """将 QAS /preview_transfer_plan 的只读预演结果压缩为飞书卡片可读的目录/文件概述。"""
+    if not isinstance(plan, dict) or not isinstance(plan.get("summary"), dict):
+        return {"available": False}
+
+    summary = plan["summary"]
+    items = plan.get("items") or []
+    quark_base = str(summary.get("quark_base") or "").rstrip("/")
+    nas_base = str(summary.get("nas_base") or "").rstrip("/")
+
+    folder_counter: dict[str, int] = {}
+    rename_samples: list[str] = []
+    skip_reason_counter: dict[str, int] = {}
+
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        status = str(it.get("status") or "")
+        if status == "transfer":
+            qdir = str(it.get("quark_dir") or "").rstrip("/")
+            if quark_base and qdir.startswith(quark_base):
+                rel_dir = qdir[len(quark_base):].lstrip("/") or "根目录"
+            else:
+                rel_dir = qdir.rsplit("/", 1)[-1] if qdir else "根目录"
+            folder_counter[rel_dir] = folder_counter.get(rel_dir, 0) + 1
+
+            if len(rename_samples) < 5:
+                src_name = str(it.get("file_name") or it.get("source_path") or "").strip()
+                dst_name = str(it.get("final_name") or src_name).strip()
+                dst_rel = f"{rel_dir}/{dst_name}" if rel_dir != "根目录" else dst_name
+                if src_name and dst_name and src_name != dst_name:
+                    rename_samples.append(f"`{src_name}` → `{dst_rel}`")
+                else:
+                    rename_samples.append(f"`{dst_rel}`")
+        elif status == "skipped":
+            reason = str(it.get("reason") or "已跳过").strip()
+            skip_reason_counter[reason] = skip_reason_counter.get(reason, 0) + 1
+
+    folder_counts = sorted(folder_counter.items(), key=lambda x: x[0])
+    skip_reasons = [
+        f"{reason}（{cnt}项）"
+        for reason, cnt in sorted(skip_reason_counter.items(), key=lambda x: -x[1])[:3]
+    ]
+
+    return {
+        "available": True,
+        "transfer_count": int(summary.get("transfer_count") or 0),
+        "skipped_count": int(summary.get("skipped_count") or 0),
+        "dir_skipped_count": int(summary.get("dir_skipped_count") or 0),
+        "conflict_count": int(summary.get("conflict_count") or 0),
+        "quark_base": quark_base,
+        "nas_base": nas_base,
+        "folder_counts": folder_counts,
+        "rename_samples": rename_samples,
+        "skip_reasons": skip_reasons,
+        "truncated": bool(summary.get("truncated")),
+    }
 
 
 class MediaPlugin:
@@ -101,12 +187,14 @@ class MediaPlugin:
         feishu: FeishuGateway,
         qas: QASClient | None = None,
         trending: TrendingService | None = None,
+        deep_catchup_delay: float = 2.5,
     ) -> None:
         self.settings = settings
         self.storage = storage
         self.feishu = feishu
         self.qas = qas or QASClient(settings)
         self.trending = trending or TrendingService()
+        self.deep_catchup_delay = deep_catchup_delay
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def _spawn(self, coro: Any) -> asyncio.Task[Any]:
@@ -225,8 +313,16 @@ class MediaPlugin:
             hint_category = str(val.get("hint_category") or "").strip()
             expected_episodes = int(val.get("expected_episodes") or 0)
             episodes_badge = str(val.get("episodes_badge") or "").strip()
+            prev_token = str(val.get("prev_token") or "").strip()
             if not query:
                 return CardActionResult(toast="缺少搜索片名", toast_type="error")
+            exclude_pwd_ids: set[str] = set()
+            if deep and prev_token:
+                prev_session = self.storage.get_session(prev_token)
+                if prev_session:
+                    exclude_pwd_ids = {
+                        str(pid) for pid in (prev_session.get("seen_pwd_ids") or []) if pid
+                    }
             self._spawn(
                 self._bg_search_and_send(
                     chat_id=event.chat_id,
@@ -235,10 +331,16 @@ class MediaPlugin:
                     hint_category=hint_category,
                     expected_episodes=expected_episodes,
                     episodes_badge=episodes_badge,
+                    exclude_pwd_ids=exclude_pwd_ids or None,
                 )
             )
+            toast_msg = (
+                f"正在深度翻找《{query}》更多有效夸克源（跳过上轮已探测并按需扩词）…"
+                if deep
+                else f"正在为《{query}》搜索并实测有效夸克源…"
+            )
             return CardActionResult(
-                toast=f"正在为《{query}》搜索并实测有效夸克源…",
+                toast=toast_msg,
                 toast_type="info",
             )
 
@@ -491,6 +593,7 @@ class MediaPlugin:
         hint_category: str = "",
         expected_episodes: int = 0,
         episodes_badge: str = "",
+        exclude_pwd_ids: set[str] | None = None,
     ) -> None:
         card = await self._search_and_build_card(
             query=query,
@@ -498,6 +601,7 @@ class MediaPlugin:
             hint_category=hint_category,
             expected_episodes=expected_episodes,
             episodes_badge=episodes_badge,
+            exclude_pwd_ids=exclude_pwd_ids,
         )
         await self.feishu.send_card(chat_id=chat_id, card=card)
 
@@ -508,6 +612,7 @@ class MediaPlugin:
         hint_category: str = "",
         expected_episodes: int = 0,
         episodes_badge: str = "",
+        exclude_pwd_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         # 若未传入豆瓣参考集数，并发查一次豆瓣集数（不影响搜盘主流程速度）
         if expected_episodes <= 0 and hasattr(self.trending, "lookup_expected_episodes"):
@@ -521,19 +626,117 @@ class MediaPlugin:
         else:
             raw_items = await self.qas.search_sources(query=query, deep=deep)
 
-        candidates = rank_search_results(raw_items, query=query, limit=24)
+        raw_pool: list[dict[str, Any]] = list(raw_items or [])
+
+        # 深度搜索时，PanSou 的 refresh=true 会触发慢速异步插件在后台补写入缓存；
+        # 稍等片刻再读一次非 refresh 缓存，能把慢速插件刚落库的晚到结果一并捞回。
+        if deep and self.deep_catchup_delay > 0:
+            await asyncio.sleep(self.deep_catchup_delay)
+            try:
+                catchup_items = await self.qas.search_sources(query=query, deep=False)
+                if catchup_items:
+                    raw_pool.extend(catchup_items)
+            except Exception as exc:
+                logger.warning("深度搜源 PanSou 补捞缓存失败: %s", exc)
+
+        excluded = set(exclude_pwd_ids or set())
+        full_ranked = rank_search_results(raw_pool, query=query, limit=500)
+        total_pwd_ids = {c.pwd_id for c in full_ranked}
+        skipped_previous = sum(1 for pid in total_pwd_ids if pid in excluded) if excluded else 0
+
+        probe_limit = 72 if deep else 24
+        batch_size = 10 if deep else 8
+        candidates = rank_search_results(
+            raw_pool,
+            query=query,
+            limit=probe_limit,
+            exclude_pwd_ids=excluded,
+        )
         probe = await self._verify_top_sources(
             candidates,
             query=query,
             max_return=5,
             expected_episodes=expected_episodes,
             episodes_badge=episodes_badge,
+            batch_size=batch_size,
         )
+
+        alive_sources = list(probe.alive_sources)
+        probed_total = probe.probed_total
+        filtered_dead = probe.filtered_dead
+        filtered_mismatch = probe.filtered_mismatch
+        probe_error = probe.probe_error
+        probed_pwd_ids = list(probe.probed_pwd_ids)
+        expanded_queries: list[str] = []
+
+        # 深度搜索若首轮有效源不足 3 条，自动扩词（去季号/去副标题/补 4K 或 全集）合并补搜
+        if deep and len(alive_sources) < 3:
+            extra_queries = expand_search_queries(query, hint_category=hint_category)[:2]
+            if extra_queries:
+                extra_results = await asyncio.gather(
+                    *[self.qas.search_sources(query=eq, deep=False) for eq in extra_queries],
+                    return_exceptions=True,
+                )
+                extra_raw: list[dict[str, Any]] = []
+                for eq, res in zip(extra_queries, extra_results):
+                    if isinstance(res, list):
+                        expanded_queries.append(eq)
+                        extra_raw.extend(res)
+                if extra_raw:
+                    extra_full = rank_search_results(extra_raw, query=query, limit=500)
+                    total_pwd_ids.update(c.pwd_id for c in extra_full)
+                    already_seen = excluded | set(probed_pwd_ids)
+                    extra_candidates = rank_search_results(
+                        extra_raw,
+                        query=query,
+                        limit=32,
+                        exclude_pwd_ids=already_seen,
+                    )
+                    if extra_candidates:
+                        extra_probe = await self._verify_top_sources(
+                            extra_candidates,
+                            query=query,
+                            max_return=max(5 - len(alive_sources), 3),
+                            expected_episodes=expected_episodes,
+                            episodes_badge=episodes_badge,
+                            batch_size=10,
+                        )
+                        probed_total += extra_probe.probed_total
+                        filtered_dead += extra_probe.filtered_dead
+                        filtered_mismatch += extra_probe.filtered_mismatch
+                        probed_pwd_ids.extend(extra_probe.probed_pwd_ids)
+                        if not alive_sources and not probe_error:
+                            probe_error = extra_probe.probe_error
+
+                        merged_alive: dict[str, RankedSource] = {s.pwd_id: s for s in alive_sources}
+                        for s in extra_probe.alive_sources:
+                            prev = merged_alive.get(s.pwd_id)
+                            if prev is None or s.score > prev.score:
+                                merged_alive[s.pwd_id] = s
+                        alive_sources = sorted(
+                            merged_alive.values(),
+                            key=lambda x: (x.score, max(x.video_count, x.max_episode), x.datetime),
+                            reverse=True,
+                        )[:5]
+
+        # 若整池已翻尽（本轮 0 条新候选可测），则清空历史跳过集，方便下次点击重头刷新
+        if probed_total == 0 and skipped_previous > 0:
+            next_seen_pwd_ids: list[str] = []
+        else:
+            seen_ordered: list[str] = list(excluded)
+            seen_set = set(seen_ordered)
+            for pid in probed_pwd_ids:
+                if pid and pid not in seen_set:
+                    seen_set.add(pid)
+                    seen_ordered.append(pid)
+            next_seen_pwd_ids = seen_ordered[-200:]
+
         token = self.storage.create_session(
             plugin=self.name,
             payload={
                 "query": query,
                 "hint_category": hint_category,
+                "seen_pwd_ids": next_seen_pwd_ids,
                 "sources": [
                     {
                         "title": s.share_title or s.title,
@@ -545,21 +748,25 @@ class MediaPlugin:
                         "max_episode": s.max_episode,
                         "sample_names": s.sample_names,
                     }
-                    for s in probe.alive_sources
+                    for s in alive_sources
                 ],
             },
         )
         return build_search_results_card(
             query=query,
-            sources=probe.alive_sources,
+            sources=alive_sources,
             session_token=token,
             hint_category=hint_category,
             expected_episodes=expected_episodes,
             episodes_badge=episodes_badge,
-            probed_total=probe.probed_total,
-            filtered_dead=probe.filtered_dead,
-            filtered_mismatch=probe.filtered_mismatch,
-            probe_error=probe.probe_error,
+            probed_total=probed_total,
+            filtered_dead=filtered_dead,
+            filtered_mismatch=filtered_mismatch,
+            probe_error=probe_error if not alive_sources else "",
+            total_candidates=len(total_pwd_ids),
+            skipped_previous=skipped_previous,
+            expanded_queries=expanded_queries,
+            is_deep=deep,
         )
 
     async def _collect_video_files(
@@ -568,15 +775,21 @@ class MediaPlugin:
         stoken: str,
         root_items: list[dict[str, Any]],
         max_depth: int = 2,
-    ) -> tuple[list[str], list[str]]:
+    ) -> ShareScanResult:
         """
-        统计分享链接内真实视频文件名与子目录名：
-        如果根目录主要包裹在子文件夹里（极常见），自动下钻最多 2 层读取真实视频清单。
+        统计分享链接内真实视频文件名、非视频文件名与子目录名：
+        如果根目录没有直接视频而包裹在子文件夹里（极常见），自动下钻最多 2 层读取真实文件清单，
+        以便准确识别有效剧集并过滤掉伪装在子目录里的有声书（.m4a/.mp3）或文档合集。
         """
         videos: list[str] = [
             str(f.get("file_name") or "")
             for f in root_items
             if not f.get("dir") and is_video_filename(str(f.get("file_name") or ""))
+        ]
+        non_videos: list[str] = [
+            str(f.get("file_name") or "")
+            for f in root_items
+            if not f.get("dir") and f.get("file_name") and not is_video_filename(str(f.get("file_name") or ""))
         ]
         sub_dirs = [
             (str(f.get("fid") or ""), str(f.get("file_name") or ""))
@@ -586,20 +799,32 @@ class MediaPlugin:
         sub_dir_names = [name for _, name in sub_dirs if name]
 
         if videos or not sub_dirs or max_depth <= 0 or not hasattr(self.qas, "build_subdir_shareurl"):
-            return videos, sub_dir_names
+            audio_count = sum(1 for n in non_videos if is_audio_or_book_filename(n))
+            return ShareScanResult(
+                videos=videos,
+                sub_dirs=sub_dir_names,
+                non_video_files=non_videos,
+                audio_book_count=audio_count,
+                has_unscanned_dirs=bool(sub_dirs and not videos),
+            )
 
         # 下钻检查最多前 4 个子目录（例如：主目录 / Season 01 / Season 02）
-        async def _scan_dir(fid: str, depth: int) -> tuple[list[str], list[str]]:
+        async def _scan_dir(fid: str, depth: int) -> tuple[list[str], list[str], list[str], bool]:
             try:
                 sub_url = self.qas.build_subdir_shareurl(shareurl, fid)
                 detail = await self.qas.get_share_detail(sub_url, stoken=stoken)
                 if not detail.get("success"):
-                    return [], []
+                    return [], [], [], True
                 lst = (detail.get("data") or {}).get("list") or []
                 vids = [
                     str(item.get("file_name") or "")
                     for item in lst
                     if not item.get("dir") and is_video_filename(str(item.get("file_name") or ""))
+                ]
+                other_files = [
+                    str(item.get("file_name") or "")
+                    for item in lst
+                    if not item.get("dir") and item.get("file_name") and not is_video_filename(str(item.get("file_name") or ""))
                 ]
                 child_dirs = [
                     (str(item.get("fid") or ""), str(item.get("file_name") or ""))
@@ -607,29 +832,47 @@ class MediaPlugin:
                     if item.get("dir") and item.get("fid")
                 ]
                 child_names = [n for _, n in child_dirs if n]
-                if not vids and child_dirs and depth > 1:
-                    nested = await asyncio.gather(
-                        *[_scan_dir(cfid, depth - 1) for cfid, _ in child_dirs[:3]],
-                        return_exceptions=True,
-                    )
-                    for res in nested:
-                        if isinstance(res, tuple):
-                            vids.extend(res[0])
-                return vids, child_names
+                unscanned = False
+                if not vids and child_dirs:
+                    if depth > 1:
+                        nested = await asyncio.gather(
+                            *[_scan_dir(cfid, depth - 1) for cfid, _ in child_dirs[:3]],
+                            return_exceptions=True,
+                        )
+                        if len(child_dirs) > 3:
+                            unscanned = True
+                        for res in nested:
+                            if isinstance(res, tuple):
+                                vids.extend(res[0])
+                                other_files.extend(res[2])
+                                unscanned = unscanned or res[3]
+                    else:
+                        unscanned = True
+                return vids, child_names, other_files, unscanned
             except Exception:
-                return [], []
+                return [], [], [], True
 
         nested_results = await asyncio.gather(
             *[_scan_dir(fid, max_depth) for fid, _ in sub_dirs[:4]],
             return_exceptions=True,
         )
         discovered_subdirs: list[str] = []
+        has_unscanned = len(sub_dirs) > 4
         for res in nested_results:
             if isinstance(res, tuple):
                 videos.extend(res[0])
                 discovered_subdirs.extend(res[1])
+                non_videos.extend(res[2])
+                has_unscanned = has_unscanned or res[3]
 
-        return videos, (discovered_subdirs or sub_dir_names)
+        audio_count = sum(1 for n in non_videos if is_audio_or_book_filename(n))
+        return ShareScanResult(
+            videos=videos,
+            sub_dirs=discovered_subdirs or sub_dir_names,
+            non_video_files=non_videos,
+            audio_book_count=audio_count,
+            has_unscanned_dirs=has_unscanned,
+        )
 
     async def _verify_top_sources(
         self,
@@ -639,12 +882,14 @@ class MediaPlugin:
         max_return: int = 5,
         expected_episodes: int = 0,
         episodes_badge: str = "",
+        batch_size: int = 8,
     ) -> ProbeSummary:
         """
-        分批并发验活最多 24 条候选源（每批 8 条）：
+        分批并发验活候选源（普通搜最多 24 条、深度搜最多 72 条）：
         - 严格剔除已失效/违规链接，绝不把死链退化返回给用户；
         - 校验真实分享目录是否包含目标片名，剔除合集帖串台链接；
-        - 下钻统计真实视频文件数与最高集数，并结合豆瓣参考集数二次重排。
+        - 下钻统计真实视频文件数与最高集数，严格剔除仅含有声书(.m4a/.mp3)/文档/广告图的非视频源；
+        - 结合豆瓣参考集数二次重排。
         """
         if not candidates:
             return ProbeSummary(alive_sources=[])
@@ -654,6 +899,7 @@ class MediaPlugin:
         filtered_dead = 0
         filtered_mismatch = 0
         errors: list[str] = []
+        probed_pwd_ids: list[str] = []
 
         async def _probe_one(src: RankedSource) -> tuple[str, RankedSource | None, str]:
             try:
@@ -672,23 +918,28 @@ class MediaPlugin:
             share_title = str((data.get("share") or {}).get("title") or "").strip()
             root_names = [str(f.get("file_name") or "") for f in items if f.get("file_name")]
 
-            # 过滤合集串台或 AI 短剧
+            # 过滤合集串台或 AI 短剧/有声书
             if is_unrelated_short_drama(query, " ".join([share_title, *root_names[:3]])):
                 return "mismatch", None, ""
             if not matches_query_content(query, share_title, root_names):
                 return "mismatch", None, ""
 
             stoken = str(data.get("stoken") or "")
-            videos, sub_dir_names = await self._collect_video_files(
+            scan = await self._collect_video_files(
                 src.shareurl, stoken, items, max_depth=2
             )
+            videos = scan.videos
+            sub_dir_names = scan.sub_dirs
             video_count, max_ep = analyze_video_files(videos)
 
-            # 根目录有文件但既没视频又没子目录（如纯广告图/文本），过滤掉
+            # 下钻后如果发现了音频/电子书/纯非视频文件（例如喜马拉雅 .m4a 有声书）且没有视频，直接剔除
             dir_count = sum(1 for f in items if f.get("dir"))
             file_count = sum(1 for f in items if not f.get("dir"))
-            if video_count == 0 and dir_count == 0:
-                return "mismatch", None, ""
+            if video_count == 0:
+                if scan.audio_book_count > 0 or not scan.has_unscanned_dirs or dir_count == 0:
+                    return "mismatch", None, ""
+                if is_unrelated_short_drama(query, " ".join(scan.non_video_files[:5])):
+                    return "mismatch", None, ""
 
             src.verified = True
             src.share_title = share_title or (root_names[0] if root_names else src.title)
@@ -705,12 +956,14 @@ class MediaPlugin:
             )
             return "alive", src, ""
 
-        batch_size = 8
-        for start in range(0, len(candidates), batch_size):
-            batch = candidates[start : start + batch_size]
+        step = max(1, batch_size)
+        for start in range(0, len(candidates), step):
+            batch = candidates[start : start + step]
             results = await asyncio.gather(*[_probe_one(c) for c in batch])
-            for status, src_obj, err in results:
+            for cand, (status, src_obj, err) in zip(batch, results):
                 probed_total += 1
+                if cand.pwd_id:
+                    probed_pwd_ids.append(cand.pwd_id)
                 if status == "alive" and src_obj is not None:
                     alive.append(src_obj)
                 elif status == "dead":
@@ -734,6 +987,7 @@ class MediaPlugin:
             filtered_dead=filtered_dead,
             filtered_mismatch=filtered_mismatch,
             probe_error=errors[0] if (not alive and errors and filtered_dead == 0) else "",
+            probed_pwd_ids=probed_pwd_ids,
         )
 
     async def _handle_share_link(
@@ -816,17 +1070,20 @@ class MediaPlugin:
         ]
         file_count = len(root_videos) if root_videos else sum(1 for f in items if not f.get("dir"))
 
-        # 若根目录没有直接视频文件但存在子目录（即使根目录有广告图/文本），下钻取真实视频文件名用于更准的正则推荐和预览
+        # 若根目录没有直接视频文件但存在子目录（即使根目录有广告图/文本），下钻取真实文件清单用于更准的正则推荐和预览
         stoken = str(data.get("stoken") or "")
         preview_files = list(root_videos or file_names)
         discovered_dirs = list(dir_names)
         if not root_videos and dir_count > 0:
-            vids, sub_dirs = await self._collect_video_files(share_url, stoken, items, max_depth=2)
-            if vids:
-                preview_files = vids
-                file_count = len(vids)
-            if sub_dirs:
-                discovered_dirs.extend(sub_dirs)
+            scan = await self._collect_video_files(share_url, stoken, items, max_depth=2)
+            if scan.videos:
+                preview_files = scan.videos
+                file_count = len(scan.videos)
+            elif scan.non_video_files:
+                preview_files = scan.non_video_files
+                file_count = len(scan.non_video_files)
+            if scan.sub_dirs:
+                discovered_dirs.extend(scan.sub_dirs)
 
         # 若分享目录包含多个明确分季子目录（如 S1+S2 / 第一季+第二季），剥离片名末尾的「第X季 / S02」避免重复套娃
         distinct_seasons = {
@@ -842,6 +1099,7 @@ class MediaPlugin:
             qas_data = {}
 
         magic_regex = qas_data.get("magic_regex") or {}
+        default_plugins = qas_data.get("task_plugins_config_default") or {}
         existing_tasks = qas_data.get("tasklist") or []
         replace_existing = any(
             str(t.get("taskname") or "").strip().lower() == taskname.lower()
@@ -883,6 +1141,28 @@ class MediaPlugin:
         except Exception as exc:
             logger.debug("正则推荐失败（使用分类默认预设）: %s", exc)
 
+        # 只读调用 QAS /preview_transfer_plan，向用户展示将创建的目录与文件重命名概述，确认后再新增
+        transfer_overview: dict[str, Any] = {"available": False}
+        if hasattr(self.qas, "preview_transfer_plan"):
+            try:
+                preview_task = self.qas.build_task_payload(
+                    taskname=taskname,
+                    shareurl=share_url,
+                    category=recommended_category,
+                    pattern=pattern,
+                    replace=replace,
+                    default_plugins=default_plugins,
+                )
+                plan = await self.qas.preview_transfer_plan(
+                    task=preview_task,
+                    magic_regex=magic_regex,
+                    shareurl=share_url,
+                    stoken=stoken,
+                )
+                transfer_overview = summarize_transfer_plan(plan)
+            except Exception as exc:
+                logger.debug("只读预演 /preview_transfer_plan 失败（降级展示文件示例）: %s", exc)
+
         smart_suffix = (
             " · 自动分季/递归改名/过滤花絮"
             if recommended_category in EPISODIC_CATEGORIES
@@ -913,6 +1193,7 @@ class MediaPlugin:
             categories=self.settings.category_list,
             session_token=token,
             replace_existing=replace_existing,
+            transfer_overview=transfer_overview,
         )
 
     async def _bg_create_and_run_task(
@@ -995,6 +1276,7 @@ class MediaPlugin:
 
             output_lines = await self.qas.run_task_now(task)
             summary = summarize_qas_output(output_lines)
+            warning_msg = detect_qas_execution_warning(output_lines, is_update=is_update)
             alist_rel = str(((task.get("addition") or {}).get("alist_sync") or {}).get("save_path") or "").strip()
             local_sync_path = f"/video{alist_rel}" if alist_rel else f"/video/{category.strip('/')}/{taskname}"
             card = build_task_saved_card(
@@ -1004,6 +1286,8 @@ class MediaPlugin:
                 regex_label=display_regex_label,
                 summary_lines=summary,
                 is_update=is_update,
+                warning=warning_msg,
+                shareurl=shareurl,
             )
         except Exception as exc:
             logger.exception("创建/执行影视追更任务失败: %s", exc)
@@ -1013,6 +1297,7 @@ class MediaPlugin:
                 regex_label=display_regex_label,
                 summary_lines=[],
                 error=str(exc),
+                shareurl=shareurl,
             )
 
         if not await self.feishu.update_card(message_id, card):
@@ -1037,12 +1322,15 @@ class MediaPlugin:
                 return
             lines = await self.qas.run_task_now(target)
             summary = summarize_qas_output(lines)
+            warning_msg = detect_qas_execution_warning(lines, is_update=True)
             card = build_task_saved_card(
                 taskname=str(target.get("taskname") or taskname),
                 savepath=str(target.get("savepath") or ""),
                 regex_label="沿用任务配置",
                 summary_lines=summary,
                 is_update=True,
+                warning=warning_msg,
+                shareurl=str(target.get("shareurl") or ""),
             )
             await self.feishu.send_card(chat_id=chat_id, card=card)
         except Exception as exc:

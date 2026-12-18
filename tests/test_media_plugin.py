@@ -276,6 +276,7 @@ def _build_env(tmp_path: Path, all_dead: bool = False):
         feishu=feishu,  # type: ignore[arg-type]
         qas=qas,  # type: ignore[arg-type]
         trending=trending,  # type: ignore[arg-type]
+        deep_catchup_delay=0.0,
     )
     router.register_plugin(plugin)
     return settings, storage, feishu, qas, router, plugin
@@ -505,5 +506,345 @@ def test_multi_season_share_strips_season_suffix_and_drills_past_ad_files(tmp_pa
         assert "确认入库追更：《剑来》" in card["header"]["title"]["content"]
         assert "剑来 第二季" not in card["header"]["title"]["content"]
         assert "3 个文件" in card_text
+
+    asyncio.run(_run())
+
+
+def test_search_card_has_quark_link_buttons_and_filters_m4a_audiobook_dir(tmp_path: Path) -> None:
+    async def _run() -> None:
+        _, _, feishu, qas, router, plugin = _build_env(tmp_path)
+
+        orig_search = qas.search_sources
+        orig_detail = qas.get_share_detail
+
+        async def _search_with_audiobook(query: str, deep: bool = False) -> list[dict[str, Any]]:
+            base = await orig_search(query, deep=deep)
+            base.insert(
+                0,
+                {
+                    "taskname": f"{query} 4K 全集",
+                    "shareurl": "https://pan.quark.cn/s/audio0001",
+                    "datetime": "2026-12-18",
+                },
+            )
+            return base
+
+        async def _detail_with_audiobook(shareurl: str, task=None, stoken: str = "") -> dict[str, Any]:
+            if "f_audio_dir" in shareurl:
+                return {
+                    "success": True,
+                    "data": {
+                        "stoken": "tk_au",
+                        "list": [
+                            {"dir": False, "fid": "a1", "file_name": "001-《云初令》001.m4a"},
+                            {"dir": False, "fid": "a2", "file_name": "002-《云初令》002.m4a"},
+                            {"dir": False, "fid": "a3", "file_name": "reader.txt"},
+                        ],
+                    },
+                }
+            if "audio0001" in shareurl:
+                return {
+                    "success": True,
+                    "data": {
+                        "stoken": "tk_au",
+                        "share": {"title": "云初令"},
+                        "list": [{"dir": True, "fid": "f_audio_dir", "file_name": "云初令"}],
+                    },
+                }
+            return await orig_detail(shareurl, task=task, stoken=stoken)
+
+        qas.search_sources = _search_with_audiobook  # type: ignore[method-assign]
+        qas.get_share_detail = _detail_with_audiobook  # type: ignore[method-assign]
+
+        await router.dispatch_card_action(
+            CardActionEvent(
+                action_id="media.search",
+                operator_open_id="ou_owner",
+                chat_id="oc_group_1",
+                open_message_id="om_card_1",
+                value={"action": "media.search", "query": "云初令"},
+            )
+        )
+        await asyncio.gather(*list(plugin._bg_tasks))
+
+        card = feishu.sent_cards[-1]["card"]
+        card_text = str(card)
+        # .m4a 有声书目录应被过滤掉
+        assert "audio0001" not in card_text
+        # 有效源必须带有夸克外链直达按钮
+        link_rows = [
+            el for el in card["elements"]
+            if el.get("tag") == "action" and any(a.get("url") for a in el.get("actions", []))
+        ]
+        assert len(link_rows) == 1
+        urls = [a["url"] for a in link_rows[0]["actions"]]
+        assert "https://pan.quark.cn/s/valid4k01" in urls
+        assert any("夸克 1" in a["text"]["content"] for a in link_rows[0]["actions"])
+
+    asyncio.run(_run())
+
+
+def test_confirm_card_shows_dry_run_overview_and_zero_transfer_warning(tmp_path: Path) -> None:
+    async def _run() -> None:
+        _, _, _, qas, _, plugin = _build_env(tmp_path)
+
+        async def _preview_ok(task: dict[str, Any], magic_regex=None, shareurl: str = "", stoken: str = "") -> dict[str, Any]:
+            return {
+                "items": [
+                    {
+                        "type": "file",
+                        "file_name": "01 4K.mkv",
+                        "final_name": "云初令.S01E01.mkv",
+                        "quark_dir": "/NAS/电视剧/云初令/Season 01",
+                        "status": "transfer",
+                    },
+                    {
+                        "type": "file",
+                        "file_name": "02.mkv",
+                        "final_name": "云初令.S01E02.mkv",
+                        "quark_dir": "/NAS/电视剧/云初令/Season 01",
+                        "status": "transfer",
+                    },
+                    {
+                        "type": "file",
+                        "file_name": "预告片.mp4",
+                        "status": "skipped",
+                        "reason": "花絮 / 广告",
+                    },
+                ],
+                "summary": {
+                    "total_files": 3,
+                    "transfer_count": 2,
+                    "skipped_count": 1,
+                    "dir_skipped_count": 0,
+                    "conflict_count": 0,
+                    "quark_base": "/NAS/电视剧/云初令",
+                    "nas_base": "/video/电视剧/云初令",
+                    "truncated": False,
+                },
+            }
+
+        qas.preview_transfer_plan = _preview_ok  # type: ignore[attr-defined]
+        card = await plugin._build_confirm_card_for_url(
+            share_url="https://pan.quark.cn/s/valid4k01",
+            query_hint="云初令",
+            hint_category="电视剧",
+        )
+        text = str(card)
+        assert card["header"]["template"] == "turquoise"
+        assert "Season 01" in text
+        assert "预计转存 **2** 个文件" in text
+        assert "`01 4K.mkv` → `Season 01/云初令.S01E01.mkv`" in text
+        assert any(
+            a.get("url") == "https://pan.quark.cn/s/valid4k01"
+            for el in card["elements"]
+            if el.get("tag") == "action"
+            for a in el.get("actions", [])
+        )
+
+        # 模拟用户直接转发有声书链接：预演 transfer_count == 0，卡片应切为橙色告警并提示原因
+        async def _preview_zero(task: dict[str, Any], magic_regex=None, shareurl: str = "", stoken: str = "") -> dict[str, Any]:
+            return {
+                "items": [
+                    {"type": "file", "file_name": "001.m4a", "status": "skipped", "reason": "不匹配当前命名规则"},
+                    {"type": "file", "file_name": "002.m4a", "status": "skipped", "reason": "不匹配当前命名规则"},
+                ],
+                "summary": {
+                    "total_files": 2,
+                    "transfer_count": 0,
+                    "skipped_count": 2,
+                    "dir_skipped_count": 0,
+                    "conflict_count": 0,
+                    "quark_base": "/NAS/电视剧/两京十五日",
+                    "nas_base": "/video/电视剧/两京十五日",
+                    "truncated": False,
+                },
+            }
+
+        qas.preview_transfer_plan = _preview_zero  # type: ignore[attr-defined]
+        warn_card = await plugin._build_confirm_card_for_url(
+            share_url="https://pan.quark.cn/s/valid4k01",
+            query_hint="两京十五日",
+            hint_category="电视剧",
+        )
+        assert warn_card["header"]["template"] == "orange"
+        assert "预演未匹配到视频" in warn_card["header"]["title"]["content"]
+        assert "不匹配当前命名规则（2项）" in str(warn_card)
+
+    asyncio.run(_run())
+
+
+def test_execution_warning_card_when_zero_saved_and_alist_fails(tmp_path: Path) -> None:
+    from app.plugins.media.cards import build_task_saved_card
+    from app.plugins.media.plugin import detect_qas_execution_warning
+
+    lines = [
+        "转存账号: 魁梧的雪豹",
+        "任务结束：没有新的转存任务",
+        "Alist同步: 夸克无新增，检查本地缺失文件",
+        "获取夸克文件列表失败，请检查网络或手动刷新alist中的夸克目录",
+    ]
+    warn = detect_qas_execution_warning(lines, is_update=False)
+    assert "未匹配到可转存的视频文件" in warn
+    card = build_task_saved_card(
+        taskname="两京十五日",
+        savepath="/NAS/电视剧/两京十五日",
+        regex_label="$TV_AUTO",
+        summary_lines=lines,
+        warning=warn,
+        shareurl="https://pan.quark.cn/s/512fb7f7456e",
+    )
+    assert card["header"]["template"] == "orange"
+    assert "执行提醒" in card["header"]["title"]["content"]
+    assert "https://pan.quark.cn/s/512fb7f7456e" in str(card)
+
+
+def test_deep_search_skips_previous_round_and_digs_beyond_24(tmp_path: Path) -> None:
+    async def _run() -> None:
+        _, _, feishu, qas, router, plugin = _build_env(tmp_path)
+
+        # 构造 30 条候选：前 24 条高分最新但全部失效，后 6 条分数稍低但真实存活
+        raw_pool: list[dict[str, Any]] = []
+        for i in range(24):
+            raw_pool.append(
+                {
+                    "taskname": f"两京十五日 4K 杜比视界 HDR 高码 全26集 #{i}",
+                    "shareurl": f"https://pan.quark.cn/s/dead{i:03d}",
+                    "datetime": f"2026-12-18 12:{i:02d}:00",
+                }
+            )
+        for j in range(6):
+            raw_pool.append(
+                {
+                    "taskname": f"两京十五日 1080P 第{j}版",
+                    "shareurl": f"https://pan.quark.cn/s/live{j:03d}",
+                    "datetime": f"2026-12-10 08:{j:02d}:00",
+                }
+            )
+
+        async def _search_pool(query: str, deep: bool = False) -> list[dict[str, Any]]:
+            return list(raw_pool) if query == "两京十五日" else []
+
+        async def _detail_pool(shareurl: str, task=None, stoken: str = "") -> dict[str, Any]:
+            if "/s/live" in shareurl:
+                return {
+                    "success": True,
+                    "data": {
+                        "stoken": "tk_live",
+                        "share": {"title": "两京十五日 全26集"},
+                        "list": [
+                            {"dir": False, "fid": f"f{k}", "file_name": f"两京十五日.S01E{k:02d}.mkv"}
+                            for k in range(1, 5)
+                        ],
+                    },
+                }
+            return {"success": False, "message": "分享已失效"}
+
+        qas.search_sources = _search_pool  # type: ignore[method-assign]
+        qas.get_share_detail = _detail_pool  # type: ignore[method-assign]
+
+        # 第一轮普通搜索：只测前 24 条，全部失效
+        await router.dispatch_card_action(
+            CardActionEvent(
+                action_id="media.search",
+                operator_open_id="ou_owner",
+                chat_id="oc_group_1",
+                open_message_id="om_1",
+                value={"action": "media.search", "query": "两京十五日"},
+            )
+        )
+        await asyncio.gather(*list(plugin._bg_tasks))
+        round1_card = feishu.sent_cards[-1]["card"]
+        assert "未找到" in round1_card["header"]["title"]["content"]
+        assert "共检索 30 条候选" in str(round1_card)
+        deep_btn = next(
+            a
+            for el in round1_card["elements"]
+            if el.get("tag") == "action"
+            for a in el.get("actions", [])
+            if a.get("value", {}).get("deep") is True
+        )
+        assert deep_btn["value"].get("prev_token")
+
+        # 第二轮点击「深度重搜」：自动跳过上轮 24 条死链，直接挖出 25~30 位的存活源
+        res2 = await router.dispatch_card_action(
+            CardActionEvent(
+                action_id="media.search",
+                operator_open_id="ou_owner",
+                chat_id="oc_group_1",
+                open_message_id="om_2",
+                value=deep_btn["value"],
+            )
+        )
+        assert "深度翻找" in res2.toast
+        await asyncio.gather(*list(plugin._bg_tasks))
+        round2_card = feishu.sent_cards[-1]["card"]
+        round2_text = str(round2_card)
+        assert "深度搜源" in round2_card["header"]["title"]["content"]
+        assert "跳过上轮 24 条" in round2_text
+        assert "https://pan.quark.cn/s/live00" in round2_text
+
+    asyncio.run(_run())
+
+
+def test_deep_search_auto_expands_queries_when_alive_sources_insufficient(tmp_path: Path) -> None:
+    async def _run() -> None:
+        _, _, feishu, qas, router, plugin = _build_env(tmp_path)
+        queried: list[str] = []
+
+        async def _search_expand(query: str, deep: bool = False) -> list[dict[str, Any]]:
+            queried.append(query)
+            if query == "剑来 第二季":
+                return [
+                    {
+                        "taskname": "剑来 第二季 4K 死链",
+                        "shareurl": "https://pan.quark.cn/s/deadmain1",
+                        "datetime": "2026-12-18",
+                    }
+                ]
+            if query == "剑来":
+                return [
+                    {
+                        "taskname": "剑来 4K 全集",
+                        "shareurl": "https://pan.quark.cn/s/expandlive1",
+                        "datetime": "2026-12-18",
+                    }
+                ]
+            return []
+
+        async def _detail_expand(shareurl: str, task=None, stoken: str = "") -> dict[str, Any]:
+            if "expandlive1" in shareurl:
+                return {
+                    "success": True,
+                    "data": {
+                        "stoken": "tk_exp",
+                        "share": {"title": "剑来 4K 全集"},
+                        "list": [
+                            {"dir": False, "fid": "v1", "file_name": "剑来.S02E01.4K.mp4"},
+                            {"dir": False, "fid": "v2", "file_name": "剑来.S02E02.4K.mp4"},
+                        ],
+                    },
+                }
+            return {"success": False, "message": "已失效"}
+
+        qas.search_sources = _search_expand  # type: ignore[method-assign]
+        qas.get_share_detail = _detail_expand  # type: ignore[method-assign]
+
+        await router.dispatch_card_action(
+            CardActionEvent(
+                action_id="media.search",
+                operator_open_id="ou_owner",
+                chat_id="oc_group_1",
+                open_message_id="om_exp",
+                value={"action": "media.search", "query": "剑来 第二季", "deep": True},
+            )
+        )
+        await asyncio.gather(*list(plugin._bg_tasks))
+
+        assert "剑来" in queried
+        card = feishu.sent_cards[-1]["card"]
+        text = str(card)
+        assert "https://pan.quark.cn/s/expandlive1" in text
+        assert "已扩词" in text
 
     asyncio.run(_run())

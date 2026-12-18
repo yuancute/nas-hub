@@ -122,3 +122,27 @@ def test_season_folder_and_path_sanitization() -> None:
     assert strip_trailing_season_tag("剑来 第二季") == "剑来"
     assert strip_trailing_season_tag("剑来 S02") == "剑来"
     assert strip_trailing_season_tag("剑来") == "剑来"
+
+
+def test_expand_search_queries_and_exclude_pwd_ids() -> None:
+    from app.plugins.media.ranker import expand_search_queries
+
+    qs = expand_search_queries("剑来 第二季", hint_category="动漫")
+    assert qs[0] == "剑来"
+    assert "剑来 4K" in qs
+    assert "剑来 全集" in qs
+
+    movie_qs = expand_search_queries("沙丘：第二部", hint_category="电影")
+    assert "沙丘" in movie_qs
+    assert all("全集" not in q for q in movie_qs)
+
+    raw = [
+        {"taskname": "两京十五日 4K 全26集", "shareurl": f"https://pan.quark.cn/s/p{i:03d}", "datetime": f"2026-12-{(i % 28) + 1:02d}"}
+        for i in range(1, 11)
+    ]
+    first_page = rank_search_results(raw, query="两京十五日", limit=4)
+    first_ids = {c.pwd_id for c in first_page}
+    assert len(first_ids) == 4
+    second_page = rank_search_results(raw, query="两京十五日", limit=4, exclude_pwd_ids=first_ids)
+    assert len(second_page) == 4
+    assert first_ids.isdisjoint({c.pwd_id for c in second_page})

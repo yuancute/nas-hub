@@ -85,9 +85,9 @@ class QASClient:
 
         if results:
             return results
-        return await self.search_pansou_direct(query)
+        return await self.search_pansou_direct(query, refresh=deep)
 
-    async def search_pansou_direct(self, query: str) -> list[dict[str, Any]]:
+    async def search_pansou_direct(self, query: str, refresh: bool = False) -> list[dict[str, Any]]:
         """直连内网 PanSou 搜索接口，仅提取夸克链接。"""
         if not self.pansou_url:
             return []
@@ -95,7 +95,12 @@ class QASClient:
             async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
                 resp = await client.get(
                     f"{self.pansou_url}/api/search",
-                    params={"kw": query, "cloud_types": "quark"},
+                    params={
+                        "kw": query,
+                        "cloud_types": "quark",
+                        "res": "merge",
+                        "refresh": "true" if refresh else "false",
+                    },
                 )
                 resp.raise_for_status()
                 body = resp.json()
@@ -167,6 +172,31 @@ class QASClient:
         async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
             resp = await client.post(
                 f"{self.base_url}/regex_recommend",
+                params=self._auth_params(),
+                json=payload,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            return (body.get("data") or {}) if body.get("success") else {}
+
+    async def preview_transfer_plan(
+        self,
+        task: dict[str, Any],
+        magic_regex: dict[str, Any] | None = None,
+        shareurl: str = "",
+        stoken: str = "",
+    ) -> dict[str, Any]:
+        """调用 QAS /preview_transfer_plan 只读预演转存目录、重命名结果与跳过原因。"""
+        payload: dict[str, Any] = {
+            "task": task,
+            "magic_regex": magic_regex or {},
+            "shareurl": shareurl or str(task.get("shareurl") or ""),
+        }
+        if stoken:
+            payload["stoken"] = stoken
+        async with httpx.AsyncClient(timeout=max(self.timeout, 25.0), trust_env=False) as client:
+            resp = await client.post(
+                f"{self.base_url}/preview_transfer_plan",
                 params=self._auth_params(),
                 json=payload,
             )

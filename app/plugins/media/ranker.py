@@ -14,6 +14,10 @@ PWD_ID_RE = re.compile(r"pan\.quark\.cn/s/([A-Za-z0-9]+)", re.IGNORECASE)
 VIDEO_EXTS = {
     ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts", ".m2ts", ".rmvb",
 }
+AUDIO_AND_BOOK_EXTS = {
+    ".m4a", ".mp3", ".flac", ".wav", ".aac", ".ogg", ".wma", ".ape",
+    ".epub", ".mobi", ".azw3", ".pdf", ".txt", ".doc", ".docx",
+}
 _ILLEGAL_PATH_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _COPY_SUFFIX_RE = re.compile(r"(?:\s*(?:\(\d+\)|（\d+）|\[副本\]|\s*-\s*副本))$")
 _TECH_NOISE_RE = re.compile(
@@ -126,6 +130,11 @@ def is_video_filename(filename: str) -> bool:
     return any(name.endswith(ext) for ext in VIDEO_EXTS)
 
 
+def is_audio_or_book_filename(filename: str) -> bool:
+    name = (filename or "").strip().lower()
+    return any(name.endswith(ext) for ext in AUDIO_AND_BOOK_EXTS)
+
+
 def extract_episode_number(filename: str) -> int:
     """从单个视频文件名中提取集数编号，无法识别返回 0。"""
     name = (filename or "").strip()
@@ -198,7 +207,14 @@ def is_unrelated_short_drama(query: str, text: str) -> bool:
     t = (text or "").lower()
     if "短剧" not in q and any(k in t for k in ("ai短剧", "短剧更新", "微短剧", "爽剧", "女频", "男频")):
         return True
-    if any(k in t for k in ("小说", "原著", "epub", "mobi", "txt全本", "有声书", "有声小说", "广播剧", "原声带", "ost")):
+    want_audio = any(k in q for k in ("有声", "听书", "广播剧", "音频", "小说", "原声"))
+    if not want_audio and any(
+        k in t
+        for k in (
+            "小说", "原著", "epub", "mobi", "txt全本", "有声书", "有声小说",
+            "有声剧", "多人剧", "喜马拉雅", "听书", "评书", "广播剧", "原声带", "ost",
+        )
+    ):
         return True
     return False
 
@@ -352,16 +368,50 @@ def rescore_verified_source(
     return src
 
 
+def expand_search_queries(query: str, hint_category: str = "") -> list[str]:
+    """深度搜源命中不足时生成补充关键词（剥离季号/副标题、补 4K / 全集），用于合并去重扩池。"""
+    q = (query or "").strip()
+    if not q:
+        return []
+    variants: list[str] = []
+    seen: set[str] = {q.lower()}
+
+    def _add(cand: str) -> None:
+        c = re.sub(r"\s+", " ", (cand or "").strip())
+        if len(c) >= 2 and c.lower() not in seen:
+            seen.add(c.lower())
+            variants.append(c)
+
+    # 1. 去掉末尾季号或冒号副标题得到核心主片名
+    core = strip_trailing_season_tag(q)
+    _add(core)
+    if any(sep in core for sep in ("：", ":", " - ", "·")):
+        main_part = re.split(r"[：:]|\s+-\s+|·", core, maxsplit=1)[0].strip()
+        _add(main_part)
+
+    base = core if len(core) >= 2 else q
+    low = base.lower()
+    if "4k" not in low and "2160" not in low:
+        _add(f"{base} 4K")
+    if hint_category != "电影" and "全集" not in low:
+        _add(f"{base} 全集")
+    return variants[:3]
+
+
 def rank_search_results(
     items: list[dict[str, Any]],
     query: str = "",
     limit: int = 24,
+    *,
+    exclude_pwd_ids: set[str] | None = None,
 ) -> list[RankedSource]:
     """
     过滤非夸克链接、剔除明显非目标短剧/小说、按 pwd_id 去重。
+    支持通过 exclude_pwd_ids 跳过上一轮已探测过的链接，实现深度重搜向后翻池。
     返回时交替混合「按时间最新」与「按画质高分」，防止老旧高分死链霸占前排。
     """
     dedup: dict[str, RankedSource] = {}
+    excluded = exclude_pwd_ids or set()
 
     for item in items or []:
         if not isinstance(item, dict):
@@ -370,7 +420,7 @@ def rank_search_results(
         if "pan.quark.cn/s/" not in raw_url.lower():
             continue
         pwd_id = extract_pwd_id(raw_url)
-        if not pwd_id:
+        if not pwd_id or pwd_id in excluded:
             continue
 
         title = str(item.get("taskname") or item.get("title") or item.get("note") or query or "未命名资源").strip()
