@@ -2,10 +2,41 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.core.cards import action_row, build_card, build_notify_card, button, hr_block, link_button, md_block, note_block
+from app.core.cards import (
+    action_row,
+    build_card,
+    build_notify_card,
+    button,
+    button_grid_row,
+    hr_block,
+    link_button,
+    md_block,
+    note_block,
+)
 from app.core.models import NotifyPayload
 from app.plugins.media.ranker import RankedMagnet, RankedSource
-from app.plugins.media.trending import CATEGORY_META, TrendingItem
+from app.plugins.media.trending import (
+    TRENDING_CATEGORIES_ORDER,
+    TrendingItem,
+    TrendingPage,
+    get_category_meta,
+    normalize_category,
+)
+
+# 各国内视频平台专属品牌色标签（飞书原生 <text_tag> 彩色徽标，最贴近行内平台图标视觉）
+# tuple: (feishu_text_tag_color, solo_label, multi_mini_label)
+PLATFORM_TAG_STYLES: dict[str, tuple[str, str, str]] = {
+    "腾讯": ("turquoise", "腾讯", "腾"),
+    "爱奇艺": ("green", "爱奇艺", "爱"),
+    "优酷": ("blue", "优酷", "优"),
+    "芒果": ("orange", "芒果", "芒"),
+    "B站": ("carmine", "B站", "B"),
+    "埋堆堆": ("yellow", "埋堆堆", "埋"),
+    "咪咕": ("violet", "咪咕", "咪"),
+    "搜狐": ("yellow", "搜狐", "搜"),
+    "央视频": ("red", "央视频", "央"),
+    "央视": ("red", "央视", "央"),
+}
 
 CATEGORY_ICONS = {
     "电视剧": "📺",
@@ -41,91 +72,260 @@ def build_loading_card(title: str, message: str) -> dict[str, Any]:
     )
 
 
+def _format_platform_tags(platforms: list[str]) -> str:
+    """将国内视频平台列表渲染为带品牌配色的飞书原生行内彩色徽标（单平台显示简称，多平台显示单字紧凑徽标）。"""
+    if not platforms:
+        return ""
+    picked = platforms[:4]
+    use_mini = len(picked) >= 2
+    tags: list[str] = []
+    for plat in picked:
+        color, solo_label, mini_label = PLATFORM_TAG_STYLES.get(plat, ("neutral", plat, plat[:1]))
+        label = mini_label if use_mini else solo_label
+        tags.append(f"<text_tag color='{color}'>{label}</text_tag>")
+    return "".join(tags)
+
+
+def _build_category_switcher_rows(active_category: str = "") -> list[dict[str, Any]]:
+    """8 大品类 2 排 × 4 列严格等宽对齐 Tab（去掉宽 Emoji 避免手机端折行错位，当前分类蓝框高亮）。"""
+    norm_active = normalize_category(active_category) if active_category else ""
+    btns: list[dict[str, Any]] = []
+    for cat_key in TRENDING_CATEGORIES_ORDER:
+        meta = get_category_meta(cat_key)
+        btns.append(
+            button(
+                meta["short"],
+                {"action": "media.trending", "category": cat_key, "page": "1"},
+                btn_type="primary" if cat_key == norm_active else "default",
+            )
+        )
+    return [
+        button_grid_row(btns[:4], columns=4),
+        button_grid_row(btns[4:8], columns=4),
+    ]
+
+
+def _format_trending_item_line(
+    display_idx: int,
+    item: TrendingItem,
+    *,
+    show_subtitle: bool = True,
+) -> str:
+    parts: list[str] = []
+    if item.rating > 0:
+        parts.append(f"⭐ {item.rating:.1f}")
+
+    meta_bits: list[str] = []
+    pub_short = item.pubdate_short
+    if pub_short:
+        meta_bits.append(pub_short)
+    ep_badge = item.episode_badge
+    if ep_badge:
+        meta_bits.append(ep_badge)
+    elif not pub_short and item.year:
+        meta_bits.append(item.year)
+    if meta_bits:
+        parts.append(f"<font color='grey'>{' · '.join(meta_bits)}</font>")
+
+    plat_tags = _format_platform_tags(item.platforms)
+    if plat_tags:
+        parts.append(plat_tags)
+    if item.is_tracked:
+        parts.append("<text_tag color='orange'>在追</text_tag>")
+
+    suffix = (" " + " ".join(parts)) if parts else ""
+    title_md = f"[{item.title}]({item.url})" if item.url else f"**{item.title}**"
+    sub_str = ""
+    if show_subtitle:
+        sub_text = item.compact_subtitle or item.subtitle[:46]
+        if sub_text:
+            sub_str = f"\n<font color='grey'>{sub_text}</font>"
+    return f"**{display_idx}.** {title_md}{suffix}{sub_str}"
+
+
 def build_trending_card(
     digest: dict[str, list[TrendingItem]],
     *,
     is_scheduled: bool = False,
     categories_requested: list[str] | None = None,
+    page_info: TrendingPage | None = None,
+    recent_days: int = 30,
+    min_rating: float = 6.0,
 ) -> dict[str, Any]:
     """
-    构建紧凑高可读性的影视上新推荐卡片：
-    每个分类采用「全宽 Markdown 片单」+「单行超短序号搜源按钮（搜 1 ~ 搜 5）」，
-    配合 action layout=flow，确保手机端窄屏 5 个按钮横向排在一行内不折成 5 行。
+    构建高信息密度且严格等宽对齐的影视上新推荐卡片：
+    - 单分类浏览（page_info 或仅 1 个品类）：每页默认 8 条 + 2 排 × 4 列等宽数字按钮 + 等宽分页栏 + 2×4 等宽分类 Tab；
+    - 精选总览（默认展示国产剧 / 国漫 / 日番各 8 条，其余 5 类通过底部 2×4 Tab 点击查看）。
     """
     elements: list[dict[str, Any]] = []
     total_count = sum(len(v) for v in digest.values())
+    is_single_category = bool(
+        page_info is not None or (categories_requested and len(categories_requested) == 1)
+    )
+    active_category = ""
+    if page_info is not None:
+        active_category = page_info.category
+    elif categories_requested and len(categories_requested) == 1:
+        active_category = categories_requested[0]
+
+    compact_overview = (not is_single_category) and (len(digest) > 3 or total_count > 10)
 
     if total_count == 0:
-        elements.append(md_block("暂时没有拉取到新的上新片单，可以稍后再试，或直接发 `搜 片名` 找资源。"))
+        elements.append(
+            md_block("暂时没有拉取到符合条件的上新片单，可以切换下方其他分类，或直接发 `搜 片名` 找资源。")
+        )
     else:
         for cat_idx, (cat_key, items) in enumerate(digest.items()):
-            meta = CATEGORY_META.get(cat_key, {"label": cat_key, "icon": "🎬", "nas_category": "电视剧"})
+            meta = get_category_meta(cat_key)
             if cat_idx > 0:
                 elements.append(hr_block())
 
-            lines = [f"**{meta['icon']} {meta['label']}**"]
+            start_num = 1
+            if page_info is not None and normalize_category(cat_key) == normalize_category(page_info.category):
+                start_num = (page_info.page - 1) * page_info.page_size + 1
+
+            header_line = f"**{meta['icon']} {meta['label']}**"
+            if is_single_category and page_info is not None and page_info.total > 0:
+                page_hint = f"第 {page_info.page}/{page_info.total_pages} 页 · " if page_info.total_pages > 1 else ""
+                if normalize_category(page_info.category) == "movie":
+                    header_line += f"  <font color='grey'>{page_hint}国内平台热播 · 共 {page_info.total} 部</font>"
+                else:
+                    header_line += f"  <font color='grey'>{page_hint}共 {page_info.total} 部 · 近{page_info.recent_days}天/连载 {page_info.recent_count} 部</font>"
+
+            lines = [header_line]
             search_buttons: list[dict[str, Any]] = []
 
-            for idx, item in enumerate(items, start=1):
-                badges: list[str] = []
-                if item.rating > 0:
-                    badges.append(f"⭐ {item.rating:.1f}")
-                ep_badge = item.episode_badge
-                if ep_badge:
-                    badges.append(f"`{ep_badge}`")
-                elif item.year:
-                    badges.append(f"`{item.year}`")
-
-                badge_str = (" · " + " ".join(badges)) if badges else ""
-                title_md = f"[{item.title}]({item.url})" if item.url else f"**{item.title}**"
-                sub_str = f"\n<font color='grey'>{item.subtitle[:54]}</font>" if item.subtitle else ""
-                lines.append(f"**{idx}.** {title_md}{badge_str}{sub_str}")
-
+            for offset, item in enumerate(items):
+                display_idx = start_num + offset
+                lines.append(
+                    _format_trending_item_line(
+                        display_idx,
+                        item,
+                        show_subtitle=not compact_overview,
+                    )
+                )
                 search_buttons.append(
                     button(
-                        f"搜 {idx}",
+                        f"{display_idx}",
                         {
                             "action": "media.search",
                             "query": item.title,
                             "hint_category": item.nas_category,
-                            "expected_episodes": item.expected_episodes,
-                            "episodes_badge": ep_badge,
+                            "expected_episodes": str(item.expected_episodes),
+                            "episodes_badge": item.episode_badge,
                         },
                         btn_type="default",
                     )
                 )
 
             elements.append(md_block("\n".join(lines)))
-            # 超短按钮 + flow 布局：手机端 5 个按钮横排在一行，不再堆叠成 5 行
-            for start in range(0, len(search_buttons), 5):
-                elements.append(action_row(search_buttons[start : start + 5], layout="flow"))
+
+            if is_single_category:
+                # 严格 4 列等宽网格（尾行不足 4 个自动补空列左对齐，与底部 2×4 Tab 像素级对齐）
+                for start in range(0, len(search_buttons), 4):
+                    elements.append(button_grid_row(search_buttons[start : start + 4], columns=4))
+            elif len(search_buttons) <= 3:
+                # 兼容多分类少条数总览（如 8 类各 3 条）：4 列等宽（3 数字 + 1 更多）
+                row_btns = search_buttons + [
+                    button(
+                        "更多 ▸",
+                        {"action": "media.trending", "category": normalize_category(cat_key), "page": "1"},
+                        btn_type="default",
+                    )
+                ]
+                elements.append(button_grid_row(row_btns, columns=4))
+            else:
+                # 默认重点关注总览（每类 8 条）：2 排 × 4 列等宽数字按钮 + 全宽翻第 2 页入口
+                for start in range(0, len(search_buttons), 4):
+                    elements.append(button_grid_row(search_buttons[start : start + 4], columns=4))
+                next_start = len(search_buttons) + 1
+                next_end = len(search_buttons) * 2
+                elements.append(
+                    button_grid_row(
+                        [
+                            button(
+                                f"更多{meta['short']} ({next_start}~{next_end}) ➡️",
+                                {"action": "media.trending", "category": normalize_category(cat_key), "page": "2"},
+                                btn_type="default",
+                            )
+                        ],
+                        columns=1,
+                    )
+                )
 
     elements.append(hr_block())
-    elements.append(
-        action_row(
-            [
-                button("📺 新剧", {"action": "media.trending", "category": "tv"}),
-                button("🌸 新番", {"action": "media.trending", "category": "anime"}),
-                button("🎬 新片", {"action": "media.trending", "category": "movie"}),
-                button("📋 追更", {"action": "media.tasks"}),
-                button("📥 下载", {"action": "media.bt_tasks"}),
-            ],
-            layout="flow",
-        )
+
+    # 单分类分页控制栏（严格等宽 2 列或 3 列对齐，明确区分当前页与翻页方向）
+    has_overview_in_nav = False
+    if page_info is not None and page_info.total_pages > 1:
+        nav_btns: list[dict[str, Any]] = []
+        if page_info.has_prev:
+            nav_btns.append(
+                button(
+                    "⬅️ 上一页",
+                    {"action": "media.trending", "category": page_info.category, "page": str(page_info.page - 1)},
+                )
+            )
+        if page_info.has_next:
+            nav_btns.append(
+                button(
+                    "下一页 ➡️",
+                    {"action": "media.trending", "category": page_info.category, "page": str(page_info.page + 1)},
+                    btn_type="primary",
+                )
+            )
+        overview_label = "🔥 总览" if len(nav_btns) >= 2 else "🔥 精选总览"
+        nav_btns.append(button(overview_label, {"action": "media.trending", "category": "", "page": "1"}))
+        has_overview_in_nav = True
+        elements.append(button_grid_row(nav_btns))
+
+    # 8 大品类 2 排 × 4 列等宽 Tab 切换栏
+    elements.extend(_build_category_switcher_rows(active_category=active_category))
+
+    # 底部工具栏（严格 2 列或 3 列等宽对齐）
+    util_btns: list[dict[str, Any]] = []
+    if is_single_category and not has_overview_in_nav:
+        util_btns.append(button("🔥 总览", {"action": "media.trending", "category": "", "page": "1"}))
+    util_btns.extend(
+        [
+            button("📋 追更", {"action": "media.tasks"}),
+            button("📥 下载", {"action": "media.bt_tasks"}),
+        ]
     )
-    footer = "数据源：豆瓣全平台实时热播榜 · 点下方序号按钮直接搜源（都在当前话题内回复）"
+    elements.append(button_grid_row(util_btns))
+
+    rating_hint = f"过滤<{min_rating:.1f}分" if min_rating > 0 else "全评分"
     if is_scheduled:
-        footer = "每日精选上新（已自动过滤近期推过的片单） · 点下方序号按钮一键搜源"
+        footer = f"每日关注精选（平台徽标：腾/爱/优/芒/B · {rating_hint} · 自动跳过在追）· 其他分类点下方 Tab"
+    elif is_single_category:
+        page_note = f"当前第 {page_info.page}/{page_info.total_pages} 页 · " if (page_info is not None and page_info.total_pages > 1) else ""
+        if normalize_category(active_category) == "movie":
+            footer = f"{page_note}优先国内爱优腾/B站已上线热片（{rating_hint}）· 点数字一键搜源"
+        elif normalize_category(active_category) in {"us_tv", "kr_tv"}:
+            footer = f"{page_note}国内高热美/韩剧 · 优先近{recent_days}天/连载（{rating_hint}）· 点数字一键搜源"
+        else:
+            footer = f"{page_note}优先爱优腾/芒果/B站近{recent_days}天新上线/连载（{rating_hint}）· 点数字一键搜源"
+    else:
+        footer = f"默认展示国产剧/国漫/日番（平台徽标：腾/爱/优/芒/B · {rating_hint}）· 其余分类点下方 Tab"
     elements.append(note_block(footer))
 
     if is_scheduled:
-        card_title = "🔥 今日影视上新推荐"
-    elif categories_requested and len(categories_requested) == 1:
-        only = categories_requested[0]
-        meta = CATEGORY_META.get(only, {"label": "影视上新", "icon": "🔥"})
-        card_title = f"{meta['icon']} 近期{meta['label']}推荐"
+        card_title = f"🔥 今日关注上新精选（近{recent_days}天优先）"
+    elif is_single_category and active_category:
+        meta = get_category_meta(active_category)
+        page_suffix = (
+            f"（第 {page_info.page}/{page_info.total_pages} 页）"
+            if page_info is not None and page_info.total_pages > 1
+            else ""
+        )
+        sub_tag = "爱优腾热播" if normalize_category(active_category) == "movie" else f"近{recent_days}天上新"
+        card_title = f"{meta['icon']} {meta['label']} · {sub_tag}{page_suffix}"
     else:
-        card_title = "🔥 近期全平台影视上新推荐"
+        focus_labels = "/".join(get_category_meta(k)["short"] for k in list(digest.keys())[:3])
+        if focus_labels and len(digest) <= 3:
+            card_title = f"🔥 上新精选 · {focus_labels}"
+        else:
+            card_title = f"🔥 影视上新精选（近{recent_days}天优先）"
 
     return build_card(title=card_title, elements=elements, template="orange")
 
@@ -553,7 +753,7 @@ def build_media_notify_card(payload: NotifyPayload) -> dict[str, Any]:
                 btn_type="primary",
             )
         )
-    elif payload.event in {"media.saved", "media.synced"}:
+    elif payload.event in {"media.saved", "media.synced", "media.updated"}:
         actions.append(button("📋 查看追更列表", {"action": "media.tasks"}))
 
     return build_notify_card(payload, actions=actions or None)

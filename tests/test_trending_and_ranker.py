@@ -282,3 +282,261 @@ def test_anti_censorship_obfuscated_folder_matching() -> None:
     assert "两京十五日 (2026) 4K HDR" in card_json
     assert "防和谐名：L 兩亰·十伍·曰" in card_json
 
+
+def test_parse_pubdate_and_recent_30d_filter_and_rating() -> None:
+    from datetime import date
+
+    from app.plugins.media.trending import (
+        TrendingItem,
+        filter_and_rank_recent_items,
+        parse_pubdate,
+    )
+
+    ref_today = date(2026, 12, 21)
+
+    # 电影节 5 月首映 + 12 月公映，应取 <= today+7d 最近的 12 月日期
+    assert parse_pubdate(["2026-05-18(戛纳电影节)", "2026-12-11(法国)"], today=ref_today) == "2026-12-11"
+    # 仅年月时补 15 日
+    assert parse_pubdate(["2026-12(中国大陆)"], today=ref_today) == "2026-12-15"
+
+    items = [
+        # 1) 45 天前开播但已完结，8.0 分 -> Tier 1
+        TrendingItem(
+            item_key="douban:old45",
+            category="hk_tv",
+            title="玫瑰战争",
+            pubdate="2026-11-06",
+            rating=7.0,
+        ),
+        # 2) 近 7 天开播但评分 5.4 < 6.0 -> 应被过滤
+        TrendingItem(
+            item_key="douban:low54",
+            category="hk_tv",
+            title="低分烂剧",
+            pubdate="2026-12-14",
+            rating=5.4,
+        ),
+        # 3) 近 7 天新剧，暂无评分 (0.0) -> 保留且 Tier 0
+        TrendingItem(
+            item_key="douban:new7",
+            category="hk_tv",
+            title="警是个大佬",
+            pubdate="2026-12-14",
+            rating=0.0,
+        ),
+        # 4) 80 天前开播的日番，正在连载更新中 -> 视作近 30 天活跃 Tier 0
+        TrendingItem(
+            item_key="douban:ongoing",
+            category="jp_anime",
+            title="药屋少女3",
+            pubdate="2026-10-02",
+            rating=8.0,
+            episodes_info="更新至12集",
+            updated_episodes=12,
+        ),
+        # 5) 200 天前老剧，非连载 -> 排在最后 Tier 4
+        TrendingItem(
+            item_key="douban:old200",
+            category="hk_tv",
+            title="上半年旧剧",
+            pubdate="2026-05-01",
+            rating=8.6,
+        ),
+    ]
+
+    ranked, recent_count = filter_and_rank_recent_items(
+        items,
+        recent_days=30,
+        min_rating=6.0,
+        today=ref_today,
+    )
+    titles = [it.title for it in ranked]
+    assert "低分烂剧" not in titles
+    assert titles == ["警是个大佬", "药屋少女3", "玫瑰战争", "上半年旧剧"]
+    assert recent_count == 2
+
+
+def test_trending_card_overview_and_single_category_pagination() -> None:
+    from app.config import Settings
+    from app.plugins.media.cards import build_trending_card
+    from app.plugins.media.trending import TRENDING_CATEGORIES_ORDER, TrendingItem, TrendingPage
+
+    def _card_buttons(card: dict) -> list[dict]:
+        out: list[dict] = []
+        for el in card["elements"]:
+            if el.get("tag") == "action":
+                out.extend(el.get("actions", []))
+            elif el.get("tag") == "column_set":
+                for col in el.get("columns", []):
+                    for sub in col.get("elements", []):
+                        if sub.get("tag") == "button":
+                            out.append(sub)
+        return out
+
+    # 默认顺序：国产剧 / 国漫 / 日番排最前；默认总览只展示这 3 类各 8 条
+    assert TRENDING_CATEGORIES_ORDER[:3] == ["cn_tv", "cn_anime", "jp_anime"]
+    default_settings = Settings()
+    assert default_settings.trending_category_list == ["cn_tv", "cn_anime", "jp_anime"]
+    assert default_settings.media_trending_digest_per_category == 8
+    assert default_settings.media_trending_limit_per_category == 8
+
+    # 1) 默认重点关注总览卡片（国产剧 / 国漫 / 日番各 8 条）：严格 column_set 等宽对齐，按钮总数在飞书限额内
+    focus_digest = {
+        cat: [
+            TrendingItem(
+                item_key=f"douban:{cat}:{i}",
+                category=cat,
+                title=f"{cat}剧{i}",
+                pubdate="2026-12-18",
+                rating=7.5 if i == 1 else 0.0,
+                episodes_info="更新至4集",
+                platforms=["腾讯", "爱奇艺", "优酷", "B站"] if i == 1 else ["腾讯"],
+                is_tracked=(cat == "cn_tv" and i == 1),
+            )
+            for i in range(1, 9)
+        ]
+        for cat in ["cn_tv", "cn_anime", "jp_anime"]
+    }
+    overview_card = build_trending_card(focus_digest, is_scheduled=False, recent_days=30, min_rating=6.0)
+    overview_text = str(overview_card)
+    assert "国产剧/国漫/日番" in overview_card["header"]["title"]["content"]
+    assert "更多国产剧 (9~16) ➡️" in overview_text
+    assert "<text_tag color='orange'>在追</text_tag>" in overview_text
+    assert "<text_tag color='turquoise'>腾</text_tag><text_tag color='green'>爱</text_tag><text_tag color='blue'>优</text_tag><text_tag color='carmine'>B</text_tag>" in overview_text
+    assert "<text_tag color='turquoise'>腾讯</text_tag>" in overview_text
+    assert "`12-18`" not in overview_text  # JSON 1.0 不渲染反引号，不得输出裸反引号
+    all_buttons = _card_buttons(overview_card)
+    assert len(all_buttons) <= 45  # 37 个按钮，远低于飞书单卡 50 按钮上限
+    grid_rows = [el for el in overview_card["elements"] if el.get("tag") == "column_set"]
+    assert grid_rows
+    assert all(row.get("flex_mode") == "none" for row in grid_rows)
+    assert all(len(row.get("columns", [])) <= 4 for row in grid_rows)
+
+    # 2) 单分类第 2 页（每页 8 条）：展示编号 9~16、2 排 × 4 列等宽按钮、清晰的上一页/下一页与 2×4 等宽 Tab
+    page2_items = [
+        TrendingItem(
+            item_key=f"douban:hk:{i}",
+            category="hk_tv",
+            title=f"港剧{i}",
+            pubdate="2026-12-10",
+            rating=7.8,
+            platforms=["优酷"],
+        )
+        for i in range(9, 17)
+    ]
+    page_info = TrendingPage(
+        category="hk_tv",
+        items=page2_items,
+        page=2,
+        page_size=8,
+        total=20,
+        recent_days=30,
+        recent_count=6,
+    )
+    cat_card = build_trending_card(
+        {"hk_tv": page2_items},
+        categories_requested=["hk_tv"],
+        page_info=page_info,
+        recent_days=30,
+        min_rating=6.0,
+    )
+    cat_text = str(cat_card)
+    assert "第 2/3 页" in cat_card["header"]["title"]["content"]
+    cat_buttons = _card_buttons(cat_card)
+    btn_labels = [a["text"]["content"] for a in cat_buttons]
+    assert "9" in btn_labels and "16" in btn_labels
+    assert "搜 9" not in cat_text and "搜 16" not in cat_text
+    assert "⬅️ 上一页" in btn_labels and "下一页 ➡️" in btn_labels
+    assert "下一页 (3/3)" not in cat_text
+    assert "🔥 总览" in btn_labels
+    assert "港剧" in btn_labels and "日番" in btn_labels
+    next_btn = next(
+        a
+        for a in cat_buttons
+        if a.get("value", {}).get("action") == "media.trending"
+        and a["text"]["content"] == "下一页 ➡️"
+    )
+    assert next_btn["value"]["page"] == "3"
+
+
+def test_domestic_platform_extraction_badges_and_ranking() -> None:
+    from datetime import date
+
+    from app.plugins.media.trending import (
+        TrendingItem,
+        extract_platforms_from_detail,
+        filter_and_rank_recent_items,
+        format_platform_badge,
+    )
+
+    detail = {
+        "vendors": [
+            {"title": "腾讯视频", "is_ad": False},
+            {"title": "爱奇艺视频", "is_ad": False},
+            {"title": "优酷视频", "is_ad": False},
+            {"title": "哔哩哔哩", "is_ad": False},
+        ]
+    }
+    platforms = extract_platforms_from_detail(detail)
+    assert platforms == ["腾讯", "爱奇艺", "优酷", "B站"]
+    assert format_platform_badge(platforms) == "爱优腾/B站"
+    assert format_platform_badge(["腾讯", "爱奇艺", "优酷"]) == "爱优腾"
+    assert format_platform_badge(["腾讯", "芒果"]) == "腾讯/芒果"
+
+    ref_today = date(2026, 12, 22)
+    # 电影：国内平台可播（即使90天前院线上映）应排在海外未引进新片之前
+    movie_items = [
+        TrendingItem(
+            item_key="douban:m_foreign",
+            category="movie",
+            title="冷门海外片",
+            pubdate="2026-12-18",
+            rating=7.0,
+            platforms=[],
+        ),
+        TrendingItem(
+            item_key="douban:m_domestic",
+            category="movie",
+            title="国产热播院线片",
+            pubdate="2026-10-01",
+            rating=7.6,
+            platforms=["腾讯", "爱奇艺"],
+        ),
+    ]
+    ranked_movies, _ = filter_and_rank_recent_items(
+        movie_items,
+        recent_days=30,
+        min_rating=6.0,
+        today=ref_today,
+    )
+    assert [m.title for m in ranked_movies] == ["国产热播院线片", "冷门海外片"]
+
+    # 港剧：同在近30天梯度内，国内平台可播优先
+    hk_items = [
+        TrendingItem(
+            item_key="douban:hk_noplat",
+            category="hk_tv",
+            title="无国内平台港剧",
+            pubdate="2026-12-18",
+            rating=7.5,
+            platforms=[],
+        ),
+        TrendingItem(
+            item_key="douban:hk_youku",
+            category="hk_tv",
+            title="优酷同步港剧",
+            pubdate="2026-12-16",
+            rating=7.4,
+            platforms=["优酷"],
+        ),
+    ]
+    ranked_hk, _ = filter_and_rank_recent_items(
+        hk_items,
+        recent_days=30,
+        min_rating=6.0,
+        today=ref_today,
+    )
+    assert [h.title for h in ranked_hk] == ["优酷同步港剧", "无国内平台港剧"]
+
+
+

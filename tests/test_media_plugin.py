@@ -869,15 +869,16 @@ def test_trending_mobile_compact_buttons_and_card_actions_stay_in_topic(tmp_path
         # 绑定固定话题
         storage.bind_route("media", "oc_group_1", "om_topic_fixed")
 
-        # 推送上新卡片 → 检查手机端按钮为超短「搜 1」+ layout="flow"
+        # 推送上新卡片 → 检查手机端按钮为等宽 column_set 网格 + 超短纯数字「1」
         targets = router.resolve_notify_targets(NotifyPayload(channel="media", title="t"))
         await plugin.push_scheduled_trending(targets)
         trending_card = feishu.sent_cards[0]["card"]
-        action_blocks = [el for el in trending_card["elements"] if el.get("tag") == "action"]
-        assert action_blocks
-        assert all(el.get("layout") == "flow" for el in action_blocks)
-        first_search_btn = action_blocks[0]["actions"][0]
-        assert first_search_btn["text"]["content"] == "搜 1"
+        grid_blocks = [el for el in trending_card["elements"] if el.get("tag") == "column_set"]
+        assert grid_blocks
+        assert all(el.get("flex_mode") == "none" for el in grid_blocks)
+        first_search_btn = grid_blocks[0]["columns"][0]["elements"][0]
+        assert first_search_btn["text"]["content"] == "1"
+        assert first_search_btn["width"] == "fill"
 
         # 在固定话题内点击卡片上的搜源按钮 → 新卡片必须回复到原话题（带 root_id 和 reply_to_message_id）
         await router.dispatch_card_action(
@@ -1149,3 +1150,175 @@ def test_magnet_fallback_search_confirm_and_bt_progress_flow(tmp_path: Path) -> 
         assert "11.9 MB/s" in status_str
 
     asyncio.run(_run())
+
+
+def test_trending_8cat_pagination_and_tracked_skip(tmp_path: Path) -> None:
+    from app.plugins.media.trending import TrendingPage
+
+    class FakePaginatedTrending:
+        def __init__(self) -> None:
+            self.warm = False
+            self.hk_items = [
+                TrendingItem(
+                    item_key=f"douban:hk:{i}",
+                    category="hk_tv",
+                    title="警是个大佬" if i == 1 else f"港剧新片{i}",
+                    pubdate="2026-12-15",
+                    rating=7.6 if i > 1 else 0.0,
+                    nas_category="电视剧",
+                    platforms=["优酷"] if i % 2 == 1 else ["腾讯"],
+                )
+                for i in range(1, 16)
+            ]
+
+        def has_cached_pool(self, category: str, **kwargs: Any) -> bool:
+            return self.warm and category == "hk_tv"
+
+        async def fetch_category_pool(self, category: str, **kwargs: Any):
+            if category == "hk_tv":
+                self.warm = True
+                return list(self.hk_items), 15
+            return [], 0
+
+        async def fetch_category_page(
+            self,
+            category: str,
+            *,
+            page: int = 1,
+            page_size: int = 10,
+            tracked_titles: set[str] | None = None,
+            **kwargs: Any,
+        ) -> TrendingPage:
+            self.warm = True
+            start = (page - 1) * page_size
+            items = []
+            for it in self.hk_items[start : start + page_size]:
+                copy = TrendingItem(**it.__dict__)
+                if tracked_titles and it.title in tracked_titles:
+                    copy.is_tracked = True
+                items.append(copy)
+            return TrendingPage(
+                category=category,
+                items=items,
+                page=page,
+                page_size=page_size,
+                total=len(self.hk_items),
+                recent_days=30,
+                recent_count=15,
+            )
+
+        async def fetch_digest(self, categories: list[str], limit_per_category: int = 3, **kwargs: Any):
+            return {"hk_tv": self.hk_items[:limit_per_category]}
+
+    async def _run() -> None:
+        settings = Settings(
+            data_dir=str(tmp_path),
+            feishu_allowed_open_ids="ou_owner",
+            media_trending_categories="hk_tv",
+            media_trending_limit_per_category=10,
+            media_trending_digest_per_category=3,
+        )
+        storage = HubStorage(settings.db_path)
+        feishu = FakeFeishu()
+        qas = FakeQAS()
+        qas.tasks.append({"taskname": "警是个大佬"})
+        router = HubRouter(settings=settings, storage=storage, feishu=feishu)  # type: ignore[arg-type]
+        fake_trending = FakePaginatedTrending()
+        plugin = MediaPlugin(
+            settings=settings,
+            storage=storage,
+            feishu=feishu,  # type: ignore[arg-type]
+            qas=qas,  # type: ignore[arg-type]
+            trending=fake_trending,  # type: ignore[arg-type]
+        )
+        router.register_plugin(plugin)
+
+        # 1) 定时推送应自动跳过已在 QAS 追更的《警是个大佬》
+        res = await plugin.push_scheduled_trending([("oc_g1", "om_root")])
+        assert res == {"pushed": 1, "items": 3}
+        sched_text = str(feishu.sent_cards[-1]["card"])
+        assert "警是个大佬" not in sched_text
+        assert "港剧新片2" in sched_text and "港剧新片4" in sched_text
+
+        # 2) 手动发「港剧」展示第 1 页 10 条，标记《警是个大佬》为 📌在追，按钮为纯数字 1~10
+        await router.dispatch_message(
+            IncomingMessage(
+                message_id="m_hk_1",
+                chat_id="oc_g1",
+                chat_type="group",
+                sender_open_id="ou_owner",
+                text="港剧",
+                root_id="om_root",
+            )
+        )
+        def _extract_buttons(card: dict[str, Any]) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for el in card.get("elements", []):
+                if el.get("tag") == "action":
+                    out.extend(el.get("actions", []))
+                elif el.get("tag") == "column_set":
+                    for col in el.get("columns", []):
+                        for sub in col.get("elements", []):
+                            if sub.get("tag") == "button":
+                                out.append(sub)
+            return out
+
+        p1_card = feishu.sent_cards[-1]["card"]
+        p1_text = str(p1_card)
+        assert "第 1/2 页" in p1_card["header"]["title"]["content"]
+        assert "警是个大佬" in p1_text and "<text_tag color='orange'>在追</text_tag>" in p1_text
+        assert "<text_tag color='blue'>优酷</text_tag>" in p1_text
+        p1_btns = _extract_buttons(p1_card)
+        p1_btn_labels = [a["text"]["content"] for a in p1_btns]
+        assert "1" in p1_btn_labels and "10" in p1_btn_labels
+        assert "搜 10" not in p1_text
+        assert "下一页 ➡️" in p1_btn_labels
+        assert "下一页 (2/2)" not in p1_text
+
+        # 3) 热缓存点击「下一页」直接同步返回 updated_card（第 2 页 11~15 条），彻底避免回调竞态
+        next_btn = next(
+            a
+            for a in p1_btns
+            if a.get("value", {}).get("action") == "media.trending"
+            and a.get("value", {}).get("page") == "2"
+        )
+        warm_res = await router.dispatch_card_action(
+            CardActionEvent(
+                action_id="media.trending",
+                operator_open_id="ou_owner",
+                chat_id="oc_g1",
+                open_message_id="om_card_hk",
+                value=next_btn["value"],
+            )
+        )
+        assert warm_res.updated_card is not None
+        p2_card = warm_res.updated_card
+        p2_text = str(p2_card)
+        assert "第 2/2 页" in p2_card["header"]["title"]["content"]
+        assert "港剧新片11" in p2_text and "港剧新片15" in p2_text
+        assert "上一页" in p2_text
+
+        # 4) 冷缓存点击「上一页」走后台 update_card 补齐
+        fake_trending.warm = False
+        prev_btn = next(
+            a
+            for a in _extract_buttons(p2_card)
+            if a.get("value", {}).get("action") == "media.trending"
+            and a.get("value", {}).get("page") == "1"
+        )
+        cold_res = await router.dispatch_card_action(
+            CardActionEvent(
+                action_id="media.trending",
+                operator_open_id="ou_owner",
+                chat_id="oc_g1",
+                open_message_id="om_card_hk",
+                value=prev_btn["value"],
+            )
+        )
+        assert cold_res.updated_card is None
+        await asyncio.gather(*list(plugin._bg_tasks))
+        back_p1 = feishu.updated_cards[-1]["card"]
+        assert "第 1/2 页" in back_p1["header"]["title"]["content"]
+
+    asyncio.run(_run())
+

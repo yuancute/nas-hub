@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -51,7 +52,12 @@ from app.plugins.media.ranker import (
     strip_trailing_season_tag,
 )
 from app.plugins.media.cloud_probe import verify_other_cloud_links
-from app.plugins.media.trending import TrendingItem, TrendingService
+from app.plugins.media.trending import (
+    TrendingItem,
+    TrendingService,
+    get_category_meta,
+    normalize_title_key,
+)
 from app.plugins.media.xunlei_client import XunleiClient, XunleiClientError
 from app.storage import HubStorage
 
@@ -66,16 +72,34 @@ TRENDING_KEYWORDS: dict[str, list[str]] = {
     "热门": [],
     "热播": [],
     "推荐": [],
+    "总览": [],
+    "精选总览": [],
+    "8类总览": [],
     "新片推荐": [],
     "影视上新": [],
     "/trending": [],
-    "新剧": ["tv"],
-    "热剧": ["tv"],
-    "电视剧": ["tv"],
-    "新番": ["anime"],
-    "动漫": ["anime"],
-    "新动漫": ["anime"],
+    "国产剧": ["cn_tv"],
+    "国剧": ["cn_tv"],
+    "新剧": ["cn_tv"],
+    "热剧": ["cn_tv"],
+    "电视剧": ["cn_tv"],
+    "港剧": ["hk_tv"],
+    "香港剧": ["hk_tv"],
+    "tvb": ["hk_tv"],
+    "美剧": ["us_tv"],
+    "英美剧": ["us_tv"],
+    "欧美剧": ["us_tv"],
+    "韩剧": ["kr_tv"],
+    "国漫": ["cn_anime"],
+    "国产动漫": ["cn_anime"],
+    "动漫": ["cn_anime"],
+    "新动漫": ["cn_anime"],
+    "日番": ["jp_anime"],
+    "日漫": ["jp_anime"],
+    "新番": ["jp_anime"],
+    "日本动漫": ["jp_anime"],
     "新电影": ["movie"],
+    "新片": ["movie"],
     "热映": ["movie"],
     "电影": ["movie"],
     "新综艺": ["variety"],
@@ -210,7 +234,10 @@ class MediaPlugin:
         self.storage = storage
         self.feishu = feishu
         self.qas = qas or QASClient(settings)
-        self.trending = trending or TrendingService()
+        self.trending = trending or TrendingService(
+            default_recent_days=settings.media_trending_recent_days,
+            default_min_rating=settings.media_trending_min_rating,
+        )
         self.qb = qb or QBittorrentClient(settings)
         self.xunlei = xunlei or XunleiClient(settings)
         self.cloud_prober = cloud_prober or verify_other_cloud_links
@@ -220,7 +247,16 @@ class MediaPlugin:
     def _spawn(self, coro: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            self._bg_tasks.discard(t)
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                logger.exception("后台影视任务执行异常: %s", exc, exc_info=exc)
+
+        task.add_done_callback(_done)
         return task
 
     def _reply_context_for_action(self, event: CardActionEvent) -> tuple[str, str]:
@@ -355,17 +391,53 @@ class MediaPlugin:
 
         if action == "media.trending":
             cat = str(val.get("category") or "").strip().lower()
+            try:
+                page = max(1, int(str(val.get("page") or "1").strip()))
+            except (TypeError, ValueError):
+                page = 1
             cats = [cat] if cat else self.settings.trending_category_list
+
+            # 翻页或切回已缓存分类时，池数据已在内存（<30ms），直接通过回调响应同步返回 updated_card，
+            # 彻底避免后台 patch 与飞书卡片回调响应竞态导致翻页无响应。
+            is_warm = hasattr(self.trending, "has_cached_pool") and all(
+                self.trending.has_cached_pool(
+                    c,
+                    recent_days=self.settings.media_trending_recent_days,
+                    min_rating=self.settings.media_trending_min_rating,
+                )
+                for c in cats
+            )
+            if is_warm:
+                try:
+                    card = await asyncio.wait_for(
+                        self.build_trending_card_for_request(
+                            categories=cats,
+                            page=page,
+                            is_scheduled=False,
+                        ),
+                        timeout=1.8,
+                    )
+                    if cat:
+                        meta = get_category_meta(cat)
+                        done_toast = f"{meta['label']} · 第 {page} 页" if page > 1 else f"已切换到 {meta['label']}（第 1 页）"
+                    else:
+                        done_toast = "已切换到精选总览"
+                    return CardActionResult(toast=done_toast, toast_type="info", updated_card=card)
+                except Exception as exc:
+                    logger.warning("同步构建已缓存上新卡片失败，降级后台更新: %s", exc)
+
             self._spawn(
                 self._bg_update_trending(
                     chat_id=event.chat_id,
                     message_id=event.open_message_id,
                     categories=cats,
+                    page=page,
                     root_id=root_id,
                     reply_to_message_id=reply_mid,
                 )
             )
-            return CardActionResult(toast="正在拉取最新热播上新榜…", toast_type="info")
+            toast_msg = f"正在加载第 {page} 页…" if cat and page > 1 else "正在拉取最新国内平台热播榜…"
+            return CardActionResult(toast=toast_msg, toast_type="info")
 
         if action == "media.tasks":
             self._spawn(
@@ -586,30 +658,80 @@ class MediaPlugin:
 
     # ---------- 定时任务：每日影视上新推荐 ----------
 
+    async def _get_tracked_task_titles(self) -> set[str]:
+        """读取 QAS 当前追更任务名，用于在推荐卡片中标记/跳过已在追的剧集。"""
+        try:
+            data = await self.qas.get_data()
+            tasks = data.get("tasklist") or []
+            return {
+                str(t.get("taskname") or "").strip()
+                for t in tasks
+                if isinstance(t, dict) and str(t.get("taskname") or "").strip()
+            }
+        except Exception as exc:
+            logger.debug("读取 QAS 追更列表用于上新去重跳过失败（忽略）: %s", exc)
+            return set()
+
     async def push_scheduled_trending(self, targets: list[tuple[str, str]]) -> dict[str, Any]:
-        """定时推送各大平台热播上新推荐（自动过滤近期已推过的片单）。"""
+        """定时推送方案 A：8 大品类近 30 天精选总览（过滤低分、已在追与近期已推，点按钮展开每类 10 条）。"""
         if not targets:
             logger.info("影视频道暂无绑定推送目标，跳过本次定时上新推荐")
             return {"pushed": 0, "reason": "no_target_bound"}
 
         categories = self.settings.trending_category_list
-        limit = self.settings.media_trending_limit_per_category
+        per_cat_limit = self.settings.media_trending_digest_per_category
         dedup_days = self.settings.media_trending_dedup_days
+        recent_days = self.settings.media_trending_recent_days
+        min_rating = self.settings.media_trending_min_rating
+
+        tracked_titles = await self._get_tracked_task_titles()
+        norm_tracked = {normalize_title_key(t) for t in tracked_titles if t}
 
         raw_digest: dict[str, list[TrendingItem]] = {}
         all_keys: list[str] = []
-        for cat in categories:
-            items = await self.trending.fetch_category(cat, limit=max(limit * 3, 15), enrich_details=False)
-            if items:
-                raw_digest[cat] = items
-                all_keys.extend(it.item_key for it in items)
+        if hasattr(self.trending, "fetch_category_pool"):
+            pools = await asyncio.gather(
+                *[
+                    self.trending.fetch_category_pool(
+                        cat,
+                        recent_days=recent_days,
+                        min_rating=min_rating,
+                    )
+                    for cat in categories
+                ],
+                return_exceptions=True,
+            )
+            for cat, res in zip(categories, pools):
+                if isinstance(res, Exception):
+                    logger.warning("定时拉取分类 %s 失败: %s", cat, res)
+                    continue
+                items, _ = res
+                if items:
+                    raw_digest[cat] = items
+                    all_keys.extend(it.item_key for it in items)
+        else:
+            for cat in categories:
+                items = await self.trending.fetch_category(
+                    cat, limit=max(per_cat_limit * 4, 15), enrich_details=False
+                )
+                if items:
+                    raw_digest[cat] = items
+                    all_keys.extend(it.item_key for it in items)
 
         unseen_keys = self.storage.filter_unseen_trending(all_keys, dedup_days=dedup_days)
         filtered_digest: dict[str, list[TrendingItem]] = {}
         to_mark: list[tuple[str, str, str]] = []
         picked_all: list[TrendingItem] = []
         for cat, items in raw_digest.items():
-            picked = [it for it in items if it.item_key in unseen_keys][:limit]
+            picked: list[TrendingItem] = []
+            for it in items:
+                if it.item_key not in unseen_keys:
+                    continue
+                if norm_tracked and normalize_title_key(it.title) in norm_tracked:
+                    continue
+                picked.append(it)
+                if len(picked) >= per_cat_limit:
+                    break
             if picked:
                 filtered_digest[cat] = picked
                 picked_all.extend(picked)
@@ -622,7 +744,12 @@ class MediaPlugin:
         if hasattr(self.trending, "enrich_episode_details"):
             await self.trending.enrich_episode_details(picked_all)
 
-        card = build_trending_card(filtered_digest, is_scheduled=True)
+        card = build_trending_card(
+            filtered_digest,
+            is_scheduled=True,
+            recent_days=recent_days,
+            min_rating=min_rating,
+        )
         delivered = 0
         for chat_id, root_id in targets:
             msg_id = await self.feishu.send_card(chat_id=chat_id, card=card, root_id=root_id)
@@ -636,6 +763,64 @@ class MediaPlugin:
 
     # ---------- 内部执行流 ----------
 
+    async def build_trending_card_for_request(
+        self,
+        categories: list[str],
+        *,
+        page: int = 1,
+        is_scheduled: bool = False,
+    ) -> dict[str, Any]:
+        """根据单分类（每页 10 条 + 翻页）或多分类总览（8 类精选）构建推荐卡片。"""
+        recent_days = self.settings.media_trending_recent_days
+        min_rating = self.settings.media_trending_min_rating
+        tracked_titles = await self._get_tracked_task_titles()
+
+        if len(categories) == 1 and hasattr(self.trending, "fetch_category_page"):
+            cat = categories[0]
+            page_info = await self.trending.fetch_category_page(
+                cat,
+                page=page,
+                page_size=self.settings.media_trending_limit_per_category,
+                recent_days=recent_days,
+                min_rating=min_rating,
+                tracked_titles=tracked_titles,
+            )
+            digest = {page_info.category: page_info.items} if page_info.items else {}
+            return build_trending_card(
+                digest,
+                is_scheduled=is_scheduled,
+                categories_requested=[page_info.category],
+                page_info=page_info,
+                recent_days=recent_days,
+                min_rating=min_rating,
+            )
+
+        per_cat = (
+            self.settings.media_trending_limit_per_category
+            if len(categories) == 1
+            else self.settings.media_trending_digest_per_category
+        )
+        try:
+            digest = await self.trending.fetch_digest(
+                categories=categories,
+                limit_per_category=per_cat,
+                recent_days=recent_days,
+                min_rating=min_rating,
+                tracked_titles=tracked_titles,
+            )
+        except TypeError:
+            digest = await self.trending.fetch_digest(
+                categories=categories,
+                limit_per_category=per_cat,
+            )
+        return build_trending_card(
+            digest,
+            is_scheduled=is_scheduled,
+            categories_requested=categories,
+            recent_days=recent_days,
+            min_rating=min_rating,
+        )
+
     async def _send_trending(
         self,
         chat_id: str,
@@ -643,15 +828,12 @@ class MediaPlugin:
         reply_to_message_id: str,
         categories: list[str],
         is_scheduled: bool = False,
+        page: int = 1,
     ) -> None:
-        digest = await self.trending.fetch_digest(
+        card = await self.build_trending_card_for_request(
             categories=categories,
-            limit_per_category=self.settings.media_trending_limit_per_category,
-        )
-        card = build_trending_card(
-            digest,
+            page=page,
             is_scheduled=is_scheduled,
-            categories_requested=categories,
         )
         await self.feishu.send_card(
             chat_id=chat_id,
@@ -665,14 +847,20 @@ class MediaPlugin:
         chat_id: str,
         message_id: str,
         categories: list[str],
+        page: int = 1,
         root_id: str = "",
         reply_to_message_id: str = "",
     ) -> None:
-        digest = await self.trending.fetch_digest(
+        started = time.monotonic()
+        card = await self.build_trending_card_for_request(
             categories=categories,
-            limit_per_category=self.settings.media_trending_limit_per_category,
+            page=page,
+            is_scheduled=False,
         )
-        card = build_trending_card(digest, is_scheduled=False, categories_requested=categories)
+        # 避免冷启动极快返回时 patch 早于飞书回调响应到达导致卡片不刷新
+        elapsed = time.monotonic() - started
+        if elapsed < 0.35:
+            await asyncio.sleep(0.35 - elapsed)
         if not await self.feishu.update_card(message_id, card):
             await self.feishu.send_card(
                 chat_id=chat_id,

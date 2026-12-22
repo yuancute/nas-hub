@@ -111,13 +111,10 @@ def create_app(
                 detail="影视频道未绑定飞书群或话题，请先在飞书内发送 /bind media 或配置 FEISHU_DEFAULT_MEDIA_CHAT_ID",
             )
         if force:
-            digest = await media_plugin.trending.fetch_digest(
+            card = await media_plugin.build_trending_card_for_request(
                 categories=cfg.trending_category_list,
-                limit_per_category=cfg.media_trending_limit_per_category,
+                is_scheduled=False,
             )
-            from app.plugins.media.cards import build_trending_card
-
-            card = build_trending_card(digest, is_scheduled=False)
             delivered = 0
             for chat_id, root_id in targets:
                 msg_id = await feishu.send_card(chat_id=chat_id, card=card, root_id=root_id)

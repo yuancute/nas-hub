@@ -80,6 +80,52 @@ def action_row(buttons: list[dict[str, Any]], layout: str = "flow") -> dict[str,
     return {"tag": "action", "layout": layout, "actions": buttons}
 
 
+def button_grid_row(
+    buttons: list[dict[str, Any]],
+    *,
+    columns: int | None = None,
+    spacing: str = "small",
+    size: str = "small",
+) -> dict[str, Any]:
+    """
+    使用飞书 JSON 1.0 column_set 构造严格等宽对齐的按钮行：
+    - flex_mode='none' + width='weighted' + button width='fill' 保证手机/PC 均边缘对齐不乱换行；
+    - 当指定 columns 且按钮数量不足时自动补空占位列，确保尾行与上方网格左对齐。
+    """
+    col_items: list[dict[str, Any]] = []
+    for btn in buttons:
+        styled_btn = {**btn, "width": "fill"}
+        if size:
+            styled_btn["size"] = size
+        col_items.append(
+            {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "vertical_align": "center",
+                "elements": [styled_btn],
+            }
+        )
+    target_cols = max(columns or len(buttons), len(buttons))
+    for _ in range(target_cols - len(buttons)):
+        col_items.append(
+            {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "vertical_align": "center",
+                "elements": [],
+            }
+        )
+    return {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "background_style": "default",
+        "horizontal_spacing": spacing,
+        "columns": col_items,
+    }
+
+
 def build_notify_card(payload: NotifyPayload, actions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     icon = LEVEL_ICON.get(payload.level, "📢")
     template = LEVEL_TEMPLATE.get(payload.level, "blue")
@@ -97,9 +143,9 @@ def build_help_card(bound_channel: str | None = None, llm_enabled: bool = False)
     ai_desc = "已开启" if llm_enabled else "未配置（纯规则零费用模式）"
     content = (
         f"{bound_desc}\n\n"
-        "**🔥 影视上新推荐**\n"
-        "• `上新` / `热门`：查看近期各大平台热播新剧 + 新番 + 新片\n"
-        "• `新剧` / `新番` / `新电影` / `新综艺`：按品类查看上新榜（自带「🔍 搜源追更」按钮）\n\n"
+        "**🔥 影视上新推荐（爱优腾/芒果/B站优先 · 近 30 天 · 过滤 <6.0 分）**\n"
+        "• `上新` / `热门`：默认展示 **国产剧 / 国漫 / 日番** 各 8 条，其余 5 类点底部 Tab 切换\n"
+        "• `国产剧` / `国漫` / `日番` / `港剧` / `电影` / `综艺` / `美剧` / `韩剧`：单分类每页 8 条，支持秒切翻页\n\n"
         "**🎬 飞书影视追更**\n"
         "• `搜 片名`（或在已绑定影视群/话题直接发片名）：搜夸克源 → 卡片选源 → 一键入库追更\n"
         "• `磁力 片名` 或 **直接转发磁力/电驴链接**：搜 PanSou 磁力/BT 源 → 可选 **⚡ 迅雷高速（主）** 或 **🧲 qBittorrent（备）** 离线下载\n"

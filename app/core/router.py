@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Any
 
 from app.config import Settings
@@ -18,6 +20,47 @@ from app.storage import HubStorage
 
 logger = logging.getLogger(__name__)
 
+NOTIFY_COALESCE_WINDOW_SECONDS = 600.0
+
+
+def _file_basename(path: str) -> str:
+    return path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip().lower()
+
+
+def _extract_notify_files(payload: NotifyPayload) -> list[str]:
+    extra_files = (payload.extra or {}).get("files")
+    if isinstance(extra_files, list):
+        cleaned = [str(item).strip() for item in extra_files if str(item).strip()]
+        if cleaned:
+            return cleaned
+    lines: list[str] = []
+    for raw in (payload.content or "").splitlines():
+        line = raw.strip().lstrip("•·-└├│─🎞️ ").strip()
+        if line:
+            lines.append(line)
+    return lines
+
+
+def _merge_notify_files(primary: list[str], secondary: list[str]) -> list[str]:
+    """合并转存与本地同步文件列表：按文件名去重，优先保留带相对目录的路径（如 Season 01/xxx.mkv）。"""
+    order: list[str] = []
+    by_base: dict[str, str] = {}
+    for item in [*primary, *secondary]:
+        clean = item.strip()
+        if not clean:
+            continue
+        base = _file_basename(clean)
+        if not base:
+            continue
+        if base not in by_base:
+            order.append(base)
+            by_base[base] = clean
+        else:
+            existing = by_base[base]
+            if ("/" in clean or "\\" in clean) and ("/" not in existing and "\\" not in existing):
+                by_base[base] = clean
+    return [by_base[b] for b in order]
+
 
 class HubRouter:
     """公共路由与权限中心：负责白名单、/bind 频道管理、插件分派与统一通知推送。"""
@@ -34,6 +77,9 @@ class HubRouter:
         self.feishu = feishu
         self.llm = llm or LLMClient(settings)
         self.plugins: list[PluginProtocol] = []
+        self._notify_lock = asyncio.Lock()
+        self._recent_media_cards: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        self._recent_notify_dedup: dict[tuple[str, str, str, str, str, tuple[str, ...]], float] = {}
 
     def register_plugin(self, plugin: PluginProtocol) -> None:
         self.plugins.append(plugin)
@@ -115,10 +161,16 @@ class HubRouter:
         if action == "trending":
             cat = str(intent.get("category") or "all").lower()
             mapping = {
-                "tv": "新剧",
-                "anime": "新番",
-                "movie": "新电影",
-                "variety": "新综艺",
+                "cn_tv": "国产剧",
+                "hk_tv": "港剧",
+                "us_tv": "美剧",
+                "kr_tv": "韩剧",
+                "cn_anime": "国漫",
+                "jp_anime": "日番",
+                "tv": "国产剧",
+                "anime": "日番",
+                "movie": "电影",
+                "variety": "综艺",
             }
             return mapping.get(cat, "上新")
         if action == "tasks":
@@ -218,27 +270,184 @@ class HubRouter:
             return [(self.settings.feishu_default_media_chat_id.strip(), "")]
         return []
 
-    async def send_notification(self, payload: NotifyPayload) -> dict[str, Any]:
-        targets = self.resolve_notify_targets(payload)
-        card: dict[str, Any] | None = None
+    def _build_notify_card(self, payload: NotifyPayload) -> dict[str, Any]:
         for plugin in self.plugins:
             if plugin.channel == payload.channel:
                 card = plugin.build_notify_card(payload)
                 if card:
-                    break
-        if card is None:
-            card = build_notify_card(payload)
+                    return card
+        return build_notify_card(payload)
 
+    def _prune_notify_cache(self, now: float) -> None:
+        expired_cards = [
+            key
+            for key, rec in self._recent_media_cards.items()
+            if now - float(rec.get("ts") or 0.0) > NOTIFY_COALESCE_WINDOW_SECONDS
+        ]
+        for key in expired_cards:
+            self._recent_media_cards.pop(key, None)
+
+        expired_dedup = [
+            key
+            for key, ts in self._recent_notify_dedup.items()
+            if now - ts > NOTIFY_COALESCE_WINDOW_SECONDS
+        ]
+        for key in expired_dedup:
+            self._recent_notify_dedup.pop(key, None)
+
+    async def send_notification(self, payload: NotifyPayload) -> dict[str, Any]:
+        targets = self.resolve_notify_targets(payload)
         if not targets:
             logger.warning("频道 %s 未绑定任何飞书推送目标，通知未投递: %s", payload.channel, payload.title)
-            return {"delivered": 0, "targets": [], "reason": "no_target_bound"}
+            return {"delivered": 0, "updated": 0, "deduped": 0, "targets": [], "reason": "no_target_bound"}
+
+        card = self._build_notify_card(payload)
+        extra = payload.extra or {}
+        taskname = str(extra.get("taskname") or "").strip()
+        task_key = taskname.lower()
+        files = _extract_notify_files(payload)
+        basenames = tuple(sorted({_file_basename(f) for f in files if _file_basename(f)}))
+        is_media_progress_event = (
+            payload.channel == "media"
+            and payload.event in {"media.saved", "media.synced"}
+            and bool(task_key)
+        )
 
         delivered = 0
-        for chat_id, root_id in targets:
-            msg_id = await self.feishu.send_card(chat_id=chat_id, card=card, root_id=root_id)
-            if msg_id is not None or not self.feishu.is_configured:
-                delivered += 1
+        updated = 0
+        deduped = 0
+
+        async with self._notify_lock:
+            now = time.monotonic()
+            self._prune_notify_cache(now)
+
+            for chat_id, root_id in targets:
+                if is_media_progress_event and basenames:
+                    dedup_key = (
+                        payload.channel,
+                        payload.event,
+                        task_key,
+                        chat_id,
+                        root_id,
+                        basenames,
+                    )
+                    if dedup_key in self._recent_notify_dedup:
+                        logger.info(
+                            "跳过重复影视通知: event=%s task=%s files=%s chat=%s",
+                            payload.event,
+                            taskname,
+                            files,
+                            chat_id,
+                        )
+                        deduped += 1
+                        continue
+
+                card_key = (payload.channel, task_key, chat_id, root_id)
+                if payload.channel == "media" and payload.event == "media.synced" and task_key:
+                    recent = self._recent_media_cards.get(card_key)
+                    if recent is not None:
+                        recent_event = str(recent.get("event") or "")
+                        recent_basenames = set(recent.get("basenames") or ())
+                        incoming_basenames = set(basenames)
+                        can_coalesce = recent_event == "media.saved" or (
+                            recent_event == "media.updated"
+                            and (not incoming_basenames or bool(incoming_basenames & recent_basenames))
+                        )
+                        if can_coalesce:
+                            merged_files = _merge_notify_files(list(recent.get("files") or []), files)
+                            merged_basenames = tuple(
+                                sorted({_file_basename(f) for f in merged_files if _file_basename(f)})
+                            )
+                            merged_title = (
+                                f"《{taskname}》追更已入库（{len(merged_files)} 个文件）"
+                                if merged_files
+                                else f"《{taskname}》追更已转存并同步本地"
+                            )
+                            merged_content = (
+                                "夸克转存 ✅ · 本地同步 ✅\n"
+                                + "\n".join(f"• {item}" for item in merged_files)
+                                if merged_files
+                                else (payload.content or "夸克转存 ✅ · 本地同步 ✅")
+                            )
+                            merged_payload = NotifyPayload(
+                                channel=payload.channel,
+                                source=payload.source,
+                                event="media.updated",
+                                level="success",
+                                title=merged_title,
+                                content=merged_content,
+                                extra={
+                                    **(recent.get("extra") or {}),
+                                    **extra,
+                                    "taskname": taskname,
+                                    "files": merged_files,
+                                    "count": len(merged_files),
+                                    "saved": True,
+                                    "synced": True,
+                                },
+                                chat_id=chat_id,
+                                root_id=root_id,
+                            )
+                            merged_card = self._build_notify_card(merged_payload)
+                            prev_msg_id = str(recent.get("message_id") or "")
+                            patched = False
+                            if prev_msg_id:
+                                patched = await self.feishu.update_card(prev_msg_id, merged_card)
+
+                            if patched or not self.feishu.is_configured:
+                                recent["event"] = "media.updated"
+                                recent["files"] = merged_files
+                                recent["basenames"] = merged_basenames
+                                recent["extra"] = merged_payload.extra
+                                recent["ts"] = now
+                                if basenames:
+                                    self._recent_notify_dedup[
+                                        (payload.channel, payload.event, task_key, chat_id, root_id, basenames)
+                                    ] = now
+                                updated += 1
+                                delivered += 1
+                                logger.info(
+                                    "已将 media.synced 合并更新至原卡片: task=%s msg_id=%s files=%s",
+                                    taskname,
+                                    prev_msg_id or "(dry-run)",
+                                    merged_files,
+                                )
+                                continue
+
+                            if incoming_basenames and incoming_basenames.issubset(recent_basenames):
+                                logger.warning(
+                                    "原地更新卡片失败，但为相同剧集已跳过重复推送: task=%s msg_id=%s files=%s",
+                                    taskname,
+                                    prev_msg_id,
+                                    files,
+                                )
+                                if basenames:
+                                    self._recent_notify_dedup[
+                                        (payload.channel, payload.event, task_key, chat_id, root_id, basenames)
+                                    ] = now
+                                deduped += 1
+                                continue
+
+                msg_id = await self.feishu.send_card(chat_id=chat_id, card=card, root_id=root_id)
+                if msg_id is not None or not self.feishu.is_configured:
+                    delivered += 1
+                    if is_media_progress_event:
+                        self._recent_media_cards[card_key] = {
+                            "event": payload.event,
+                            "message_id": msg_id or "",
+                            "files": files,
+                            "basenames": basenames,
+                            "extra": dict(extra),
+                            "ts": now,
+                        }
+                        if basenames:
+                            self._recent_notify_dedup[
+                                (payload.channel, payload.event, task_key, chat_id, root_id, basenames)
+                            ] = now
+
         return {
             "delivered": delivered,
+            "updated": updated,
+            "deduped": deduped,
             "targets": [{"chat_id": c, "root_id": r} for c, r in targets],
         }

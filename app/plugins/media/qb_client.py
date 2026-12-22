@@ -124,8 +124,24 @@ class QBittorrentClient:
                 if resp.status_code == 403 and self.username:
                     await self._ensure_auth(client)
                     resp = await client.post(f"{self.base_url}/api/v2/torrents/add", data=form)
-                if resp.status_code == 200 and "ok" in resp.text.lower():
-                    return {"success": True, "save_path": save_path, "message": "已提交到 qBittorrent"}
+                if resp.status_code == 200:
+                    body_text = resp.text.strip()
+                    if "ok" in body_text.lower():
+                        return {"success": True, "save_path": save_path, "message": "已提交到 qBittorrent"}
+                    # qBittorrent 5.x+ 返回 JSON：{"added_torrent_ids":[...],"failure_count":0}
+                    try:
+                        payload = resp.json()
+                    except Exception:
+                        payload = None
+                    if isinstance(payload, dict):
+                        added_ids = payload.get("added_torrent_ids") or []
+                        failure_count = int(payload.get("failure_count") or 0)
+                        if added_ids or ("failure_count" in payload and failure_count == 0):
+                            return {
+                                "success": True,
+                                "save_path": save_path,
+                                "message": "已提交到 qBittorrent",
+                            }
                 return {
                     "success": False,
                     "message": f"qBittorrent 拒绝任务（HTTP {resp.status_code}：{resp.text.strip()[:80]}）",

@@ -38,12 +38,15 @@ class Settings(BaseSettings):
     xunlei_webui_hint: str = "http://192.168.31.24:2345"
     media_categories: str = "电视剧,动漫,电影,综艺,儿童"
 
-    # 影视上新推荐配置
+    # 影视上新推荐配置（默认总览只展示重点关注的 3 类，每类 8 条；其余 5 类通过底部 Tab 切换）
     media_trending_enabled: bool = True
     media_trending_cron: str = "30 19 * * *"
-    media_trending_categories: str = "tv,anime,movie"
-    media_trending_limit_per_category: int = 5
-    media_trending_dedup_days: int = 14
+    media_trending_categories: str = "cn_tv,cn_anime,jp_anime"
+    media_trending_limit_per_category: int = 8
+    media_trending_digest_per_category: int = 8
+    media_trending_recent_days: int = 30
+    media_trending_min_rating: float = 6.0
+    media_trending_dedup_days: int = 7
 
     # 可选轻量 AI 兜底配置（A 路线）
     llm_base_url: str = ""
@@ -82,7 +85,11 @@ class Settings(BaseSettings):
             for c in self.media_trending_categories.split(",")
             if c.strip()
         ]
-        return items or ["tv", "anime", "movie"]
+        return items or [
+            "cn_tv",
+            "cn_anime",
+            "jp_anime",
+        ]
 
     @property
     def feishu_configured(self) -> bool:

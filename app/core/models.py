@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 @dataclass
@@ -44,6 +44,16 @@ class NotifyPayload(BaseModel):
     extra: dict[str, Any] = Field(default_factory=dict)
     chat_id: str | None = None
     root_id: str | None = None
+
+    @field_validator("level", mode="before")
+    @classmethod
+    def _normalize_level(cls, value: Any) -> str:
+        raw = str(value or "info").strip().lower()
+        if raw == "warning":
+            return "warn"
+        if raw in {"critical", "fatal"}:
+            return "error"
+        return raw
 
 
 class PluginProtocol(Protocol):

@@ -158,6 +158,12 @@ class FeishuGateway:
                     open_message_id=getattr(ctx, "open_message_id", "") or "",
                     value=raw_value if isinstance(raw_value, dict) else {},
                 )
+                logger.info(
+                    "收到飞书卡片回调 action=%s value=%s msg=%s",
+                    card_event.action_id,
+                    card_event.value,
+                    card_event.open_message_id,
+                )
 
                 if self._main_loop and self._on_card_action:
                     fut = asyncio.run_coroutine_threadsafe(self._on_card_action(card_event), self._main_loop)
