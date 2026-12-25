@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""station-nas 运维与文件辅助工具（供 Codex CLI / Claude Code 安全调用）。
+
+职责边界：
+- 运维巡检：status / ps / stats / logs / inspect / compose-list / compose-cat（只读 + 自动脱敏）
+- 笔记管理（/note）：note-list / note-read / note-search / note-write / note-append（支持直接读写并自动对齐 5000:800 属主）
+- 影视扫描（/video）：video-list / video-du / video-find / video-trash（严格只读；清理/移动通过飞书 nas-action 确认执行）
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+DOCKER_ROOT = Path(os.environ.get("AGENT_DOCKER_ROOT", "/mnt/public/volume1/@home/UID_5000/docker"))
+VIDEO_ROOT = Path(os.environ.get("AGENT_VIDEO_ROOT", "/video"))
+NOTE_ROOT = Path(os.environ.get("AGENT_NOTE_ROOT", "/note"))
+FILE_UID = int(os.environ.get("AGENT_FILE_UID", "5000"))
+FILE_GID = int(os.environ.get("AGENT_FILE_GID", "800"))
+
+SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+SECRET_LINE_RE = re.compile(
+    r"(?i)(token|secret|password|passwd|api_key|apikey|cookie|auth)\s*[:=]\s*([^\s'\"#]+|'[^']*'|\"[^\"]*\")"
+)
+
+
+def _run(argv: list[str], timeout: int = 15) -> str:
+    try:
+        res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        out = (res.stdout or "") + (("\n" + res.stderr) if res.stderr else "")
+        return out.strip()
+    except Exception as exc:
+        return f"ERROR: {exc}"
+
+
+def _mask_secrets(text: str) -> str:
+    return SECRET_LINE_RE.sub(lambda m: f"{m.group(1)}=***MASKED***", text)
+
+
+def _fmt_size(num_bytes: int) -> str:
+    v = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if v < 1024.0 or unit == "TB":
+            return f"{v:.1f} {unit}" if unit != "B" else f"{int(v)} B"
+        v /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _resolve_under(root: Path, rel: str = "") -> Path:
+    base = root.resolve()
+    clean = (rel or "").strip().lstrip("/")
+    target = (base / clean).resolve() if clean else base
+    try:
+        target.relative_to(base)
+    except ValueError:
+        print(f"Access denied: path escapes {base}", file=sys.stderr)
+        sys.exit(2)
+    return target
+
+
+def _safe_chown(path: Path, stop_at: Path) -> None:
+    if os.geteuid() != 0:
+        return
+    stop = stop_at.resolve()
+    cur = path.resolve()
+    while True:
+        try:
+            os.chown(cur, FILE_UID, FILE_GID)
+        except OSError:
+            pass
+        if cur == stop or cur.parent == cur:
+            break
+        cur = cur.parent
+
+
+def _dir_size(path: Path) -> int:
+    if path.is_file() or path.is_symlink():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    for root_dir, _, files in os.walk(path, followlinks=False):
+        for fname in files:
+            try:
+                total += os.lstat(os.path.join(root_dir, fname)).st_size
+            except OSError:
+                pass
+    return total
+
+
+# ==================== 运维巡检 ====================
+
+
+def cmd_status() -> None:
+    print("=== UPTIME ===")
+    print(_run(["uptime"]))
+    print("\n=== MEMORY ===")
+    print(_run(["free", "-h"]))
+    print("\n=== DISK ===")
+    disk_targets = ["/"]
+    for p in (DOCKER_ROOT, VIDEO_ROOT, NOTE_ROOT):
+        if p.exists() and str(p) not in disk_targets:
+            disk_targets.append(str(p))
+    print(_run(["df", "-h", *disk_targets]))
+    print("\n=== CONTAINERS ===")
+    print(_run(["docker", "ps", "-a", "--format", "table {{.Names}}\t{{.Image}}\t{{.Status}}"]))
+
+
+def cmd_ps() -> None:
+    print(_run(["docker", "ps", "-a", "--format", "table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"]))
+
+
+def cmd_stats() -> None:
+    print(_run(["docker", "stats", "--no-stream", "--format", "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}"], timeout=25))
+
+
+def cmd_logs(args: list[str]) -> None:
+    if not args:
+        print("Usage: nas-ops logs <container> [lines]", file=sys.stderr)
+        sys.exit(2)
+    name = args[0]
+    if not SAFE_NAME_RE.match(name):
+        print(f"Invalid container name: {name}", file=sys.stderr)
+        sys.exit(2)
+    lines = 80
+    if len(args) >= 2 and args[1].isdigit():
+        lines = max(1, min(int(args[1]), 200))
+    print(_mask_secrets(_run(["docker", "logs", "--tail", str(lines), name])))
+
+
+def cmd_inspect(args: list[str]) -> None:
+    if not args or not SAFE_NAME_RE.match(args[0]):
+        print("Usage: nas-ops inspect <container>", file=sys.stderr)
+        sys.exit(2)
+    raw = _run(["docker", "inspect", args[0]])
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list) and data:
+            item = data[0]
+            summary = {
+                "Name": item.get("Name"),
+                "Image": (item.get("Config") or {}).get("Image"),
+                "State": item.get("State"),
+                "RestartPolicy": (item.get("HostConfig") or {}).get("RestartPolicy"),
+                "Mounts": [
+                    {"Source": m.get("Source"), "Destination": m.get("Destination"), "RW": m.get("RW")}
+                    for m in (item.get("Mounts") or [])
+                ],
+                "Networks": list(((item.get("NetworkSettings") or {}).get("Networks") or {}).keys()),
+            }
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return
+    except Exception:
+        pass
+    print(_mask_secrets(raw[:3000]))
+
+
+def cmd_compose_list() -> None:
+    if not DOCKER_ROOT.is_dir():
+        print(f"Docker root not mounted: {DOCKER_ROOT}")
+        return
+    for entry in sorted(DOCKER_ROOT.iterdir()):
+        if not entry.is_dir():
+            continue
+        files = [f for f in ("docker-compose.yaml", "docker-compose.yml", "compose.yaml") if (entry / f).is_file()]
+        if files:
+            print(f"{entry.name}\t{files[0]}")
+
+
+def cmd_compose_cat(args: list[str]) -> None:
+    if not args or not SAFE_NAME_RE.match(args[0]):
+        print("Usage: nas-ops compose-cat <project>", file=sys.stderr)
+        sys.exit(2)
+    proj = _resolve_under(DOCKER_ROOT, args[0])
+    for fname in ("docker-compose.yaml", "docker-compose.yml", "compose.yaml"):
+        fp = proj / fname
+        if fp.is_file():
+            print(_mask_secrets(fp.read_text(encoding="utf-8", errors="replace")))
+            return
+    print(f"No compose file in {proj}", file=sys.stderr)
+    sys.exit(1)
+
+
+# ==================== /note 笔记读写（直写免确认） ====================
+
+
+def cmd_note_list(args: list[str]) -> None:
+    if not NOTE_ROOT.is_dir():
+        print(f"Note root not mounted: {NOTE_ROOT}", file=sys.stderr)
+        sys.exit(1)
+    subdir = args[0] if args else ""
+    target = _resolve_under(NOTE_ROOT, subdir)
+    if not target.is_dir():
+        print(f"Directory not found: {subdir}", file=sys.stderr)
+        sys.exit(1)
+    base = NOTE_ROOT.resolve()
+    entries: list[str] = []
+    for root_dir, dirs, files in os.walk(target):
+        dirs[:] = sorted(d for d in dirs if d != ".trash" and not d.startswith(".git"))
+        rel_dir = Path(root_dir).resolve().relative_to(base)
+        for fname in sorted(files):
+            fp = Path(root_dir) / fname
+            rel_file = str((rel_dir / fname) if str(rel_dir) != "." else Path(fname))
+            try:
+                sz = _fmt_size(fp.stat().st_size)
+            except OSError:
+                sz = "?"
+            entries.append(f"{rel_file}\t{sz}")
+            if len(entries) >= 200:
+                break
+        if len(entries) >= 200:
+            break
+    if not entries:
+        print("(空目录)")
+        return
+    print("\n".join(entries))
+
+
+def cmd_note_read(args: list[str]) -> None:
+    if not args:
+        print("Usage: nas-ops note-read <rel_path>", file=sys.stderr)
+        sys.exit(2)
+    target = _resolve_under(NOTE_ROOT, args[0])
+    if not target.is_file():
+        print(f"Note file not found: {args[0]}", file=sys.stderr)
+        sys.exit(1)
+    text = target.read_text(encoding="utf-8", errors="replace")
+    if len(text) > 12000:
+        print(text[:12000] + "\n...(内容过长已截断)")
+    else:
+        print(text)
+
+
+def cmd_note_search(args: list[str]) -> None:
+    if not args:
+        print("Usage: nas-ops note-search <keyword>", file=sys.stderr)
+        sys.exit(2)
+    kw = " ".join(args).strip().lower()
+    if not kw or not NOTE_ROOT.is_dir():
+        return
+    base = NOTE_ROOT.resolve()
+    hits: list[str] = []
+    for root_dir, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d != ".trash" and not d.startswith(".git"))
+        for fname in sorted(files):
+            fp = Path(root_dir) / fname
+            rel = str(fp.resolve().relative_to(base))
+            if kw in rel.lower():
+                hits.append(f"[文件名匹配] {rel}")
+                continue
+            try:
+                if fp.stat().st_size > 2 * 1024 * 1024:
+                    continue
+                content = fp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for idx, line in enumerate(content.splitlines(), 1):
+                if kw in line.lower():
+                    hits.append(f"{rel}:{idx}: {line.strip()[:120]}")
+                    break
+            if len(hits) >= 40:
+                break
+        if len(hits) >= 40:
+            break
+    print("\n".join(hits) if hits else "未找到匹配的笔记")
+
+
+def _read_note_content(args: list[str]) -> str:
+    if len(args) >= 2:
+        return " ".join(args[1:])
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    print("Missing content argument or stdin", file=sys.stderr)
+    sys.exit(2)
+
+
+def cmd_note_write(args: list[str], *, append: bool = False) -> None:
+    if not args:
+        op = "note-append" if append else "note-write"
+        print(f"Usage: nas-ops {op} <rel_path> [content]  (or pipe content via stdin)", file=sys.stderr)
+        sys.exit(2)
+    if not NOTE_ROOT.is_dir():
+        print(f"Note root not mounted: {NOTE_ROOT}", file=sys.stderr)
+        sys.exit(1)
+    rel = args[0].strip().lstrip("/")
+    if not rel or rel == ".trash" or rel.startswith(".trash/"):
+        print("Invalid note path", file=sys.stderr)
+        sys.exit(2)
+    target = _resolve_under(NOTE_ROOT, rel)
+    if target == NOTE_ROOT.resolve() or target.is_dir():
+        print("Target path must be a file, not a directory", file=sys.stderr)
+        sys.exit(2)
+
+    content = _read_note_content(args)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if append and target.exists():
+        existing = target.read_text(encoding="utf-8", errors="replace")
+        sep = "" if (not existing or existing.endswith("\n")) else "\n"
+        new_text = existing + sep + content
+        if not new_text.endswith("\n"):
+            new_text += "\n"
+        target.write_text(new_text, encoding="utf-8")
+    else:
+        final = content if content.endswith("\n") else (content + "\n")
+        target.write_text(final, encoding="utf-8")
+
+    _safe_chown(target, NOTE_ROOT)
+    rel_out = str(target.relative_to(NOTE_ROOT.resolve()))
+    action_cn = "已追加写入" if append else "已写入"
+    print(f"OK: {action_cn} /note/{rel_out} ({_fmt_size(target.stat().st_size)})")
+
+
+# ==================== /video 影视目录只读扫描 ====================
+
+
+def cmd_video_list(args: list[str]) -> None:
+    if not VIDEO_ROOT.is_dir():
+        print(f"Video root not mounted: {VIDEO_ROOT}", file=sys.stderr)
+        sys.exit(1)
+    subdir = args[0] if args else ""
+    target = _resolve_under(VIDEO_ROOT, subdir)
+    if not target.exists():
+        print(f"Path not found: {subdir}", file=sys.stderr)
+        sys.exit(1)
+    if target.is_file():
+        print(f"{subdir}\t{_fmt_size(target.stat().st_size)}")
+        return
+    base = VIDEO_ROOT.resolve()
+    rows: list[str] = []
+    for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+        if entry.name == ".trash":
+            continue
+        rel = str(entry.resolve().relative_to(base))
+        kind = "DIR " if entry.is_dir() else "FILE"
+        sz = _fmt_size(_dir_size(entry)) if entry.is_dir() else _fmt_size(entry.stat().st_size)
+        rows.append(f"{kind}\t{sz:>10}\t{rel}")
+        if len(rows) >= 120:
+            break
+    print("\n".join(rows) if rows else "(空目录)")
+
+
+def cmd_video_du(args: list[str]) -> None:
+    if not VIDEO_ROOT.is_dir():
+        print(f"Video root not mounted: {VIDEO_ROOT}", file=sys.stderr)
+        sys.exit(1)
+    subdir = args[0] if args else ""
+    target = _resolve_under(VIDEO_ROOT, subdir)
+    if not target.is_dir():
+        print(f"Directory not found: {subdir}", file=sys.stderr)
+        sys.exit(1)
+    base = VIDEO_ROOT.resolve()
+    # 根目录按「分类/片名」两级统计，子目录按下一级统计
+    items: list[tuple[int, str]] = []
+    if target == base:
+        for cat in sorted(target.iterdir()):
+            if cat.name == ".trash" or not cat.is_dir():
+                continue
+            has_child = False
+            for child in cat.iterdir():
+                has_child = True
+                items.append((_dir_size(child), str(child.resolve().relative_to(base))))
+            if not has_child:
+                items.append((0, str(cat.resolve().relative_to(base))))
+    else:
+        for child in target.iterdir():
+            if child.name == ".trash":
+                continue
+            items.append((_dir_size(child), str(child.resolve().relative_to(base))))
+    items.sort(key=lambda x: x[0], reverse=True)
+    if not items:
+        print("(空目录)")
+        return
+    for sz, rel in items[:30]:
+        print(f"{_fmt_size(sz):>10}\t{rel}")
+
+
+def cmd_video_find(args: list[str]) -> None:
+    if not args:
+        print("Usage: nas-ops video-find <keyword>", file=sys.stderr)
+        sys.exit(2)
+    if not VIDEO_ROOT.is_dir():
+        print(f"Video root not mounted: {VIDEO_ROOT}", file=sys.stderr)
+        sys.exit(1)
+    kw = " ".join(args).strip().lower()
+    base = VIDEO_ROOT.resolve()
+    hits: list[str] = []
+    for root_dir, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d != ".trash")
+        for dname in list(dirs):
+            if kw in dname.lower():
+                dp = Path(root_dir) / dname
+                hits.append(f"DIR \t{_fmt_size(_dir_size(dp)):>10}\t{dp.resolve().relative_to(base)}")
+        for fname in sorted(files):
+            if kw in fname.lower():
+                fp = Path(root_dir) / fname
+                try:
+                    sz = _fmt_size(fp.stat().st_size)
+                except OSError:
+                    sz = "?"
+                hits.append(f"FILE\t{sz:>10}\t{fp.resolve().relative_to(base)}")
+        if len(hits) >= 60:
+            break
+    print("\n".join(hits[:60]) if hits else f"未在 /video 中找到包含「{kw}」的文件或目录")
+
+
+def cmd_video_trash() -> None:
+    trash_dir = VIDEO_ROOT / ".trash"
+    if not trash_dir.is_dir():
+        print("/video/.trash 回收站为空")
+        return
+    items = sorted(trash_dir.iterdir())
+    if not items:
+        print("/video/.trash 回收站为空")
+        return
+    total = 0
+    lines: list[str] = []
+    for entry in items:
+        sz = _dir_size(entry)
+        total += sz
+        lines.append(f"{_fmt_size(sz):>10}\t.trash/{entry.name}")
+    lines.append(f"合计回收站占用：{_fmt_size(total)}")
+    print("\n".join(lines))
+
+
+def cmd_note_memo(args: list[str]) -> None:
+    if not NOTE_ROOT.is_dir():
+        print(f"Note root not mounted: {NOTE_ROOT}", file=sys.stderr)
+        sys.exit(1)
+    content = " ".join(args).strip() if args else (sys.stdin.read().strip() if not sys.stdin.isatty() else "")
+    if not content:
+        print("Usage: nas-ops note-memo <content>", file=sys.stderr)
+        sys.exit(2)
+    from datetime import datetime
+
+    dt = datetime.now()
+    vault = NOTE_ROOT / "nas-vault" if (NOTE_ROOT / "nas-vault").is_dir() else NOTE_ROOT
+    rel_dir = Path("nas-vault/Inbox") if vault != NOTE_ROOT else Path("Inbox")
+    target = (NOTE_ROOT / rel_dir / f"{dt.strftime('%Y-%m')}.md").resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    date_hdr = f"## {dt.strftime('%Y-%m-%d')}"
+    ts = dt.strftime("%H:%M")
+    lines = content.splitlines()
+    bullet = f"- `{ts}` {lines[0]}\n" if len(lines) == 1 else f"- `{ts}` {lines[0]}\n" + "\n".join(f"  {l}" for l in lines[1:]) + "\n"
+    if not target.exists():
+        target.write_text(
+            f"---\ntype: inbox\nmonth: {dt.strftime('%Y-%m')}\ntags: [inbox, 随手记]\n---\n\n"
+            f"# 随手记 Inbox ({dt.strftime('%Y-%m')})\n\n{date_hdr}\n\n{bullet}",
+            encoding="utf-8",
+        )
+    else:
+        existing = target.read_text(encoding="utf-8", errors="replace")
+        if date_hdr in existing:
+            sep = "" if existing.endswith("\n") else "\n"
+            target.write_text(existing + sep + bullet, encoding="utf-8")
+        else:
+            sep = "\n" if existing.endswith("\n") else "\n\n"
+            target.write_text(f"{existing}{sep}{date_hdr}\n\n{bullet}", encoding="utf-8")
+    _safe_chown(target, NOTE_ROOT)
+    rel_out = str(target.relative_to(NOTE_ROOT.resolve()))
+    print(f"OK: 已归档随手记至 /note/{rel_out}")
+
+
+def cmd_note_daily(args: list[str]) -> None:
+    if not NOTE_ROOT.is_dir():
+        print(f"Note root not mounted: {NOTE_ROOT}", file=sys.stderr)
+        sys.exit(1)
+    content = " ".join(args).strip() if args else (sys.stdin.read().strip() if not sys.stdin.isatty() else "")
+    if not content:
+        print("Usage: nas-ops note-daily <content>", file=sys.stderr)
+        sys.exit(2)
+    from datetime import datetime
+
+    dt = datetime.now()
+    vault = NOTE_ROOT / "nas-vault" if (NOTE_ROOT / "nas-vault").is_dir() else NOTE_ROOT
+    rel_dir = Path("nas-vault/日记") if vault != NOTE_ROOT else Path("日记")
+    target = (NOTE_ROOT / rel_dir / f"{dt.strftime('%Y-%m-%d')}.md").resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        target.write_text(
+            f"---\ndate: {dt.strftime('%Y-%m-%d')}\ntags: [日记]\n---\n\n# {dt.strftime('%Y-%m-%d')} 日记\n\n",
+            encoding="utf-8",
+        )
+    existing = target.read_text(encoding="utf-8", errors="replace")
+    sep = "" if existing.endswith("\n") else "\n"
+    ts = dt.strftime("%H:%M")
+    lines = content.splitlines()
+    bullet = f"- `{ts}` {lines[0]}\n" if len(lines) == 1 else f"- `{ts}` {lines[0]}\n" + "\n".join(f"  {l}" for l in lines[1:]) + "\n"
+    target.write_text(existing + sep + bullet, encoding="utf-8")
+    _safe_chown(target, NOTE_ROOT)
+    rel_out = str(target.relative_to(NOTE_ROOT.resolve()))
+    print(f"OK: 已追加日记至 /note/{rel_out}")
+
+
+def cmd_video_lint(args: list[str]) -> None:
+    if not VIDEO_ROOT.is_dir():
+        print(f"Video root not mounted: {VIDEO_ROOT}", file=sys.stderr)
+        sys.exit(1)
+    subdir = args[0] if args else ""
+    target = _resolve_under(VIDEO_ROOT, subdir)
+    if not target.is_dir():
+        print(f"Directory not found: {subdir}", file=sys.stderr)
+        sys.exit(1)
+    video_exts = {".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".flv", ".wmv", ".webm", ".rmvb", ".iso"}
+    junk_exts = {".url", ".exe", ".bat", ".cmd", ".scr", ".lnk", ".html", ".htm", ".apk"}
+    junk_re = re.compile(r"(阳光电影|电影天堂|dytt|ygdy8|www\.[a-z0-9-]+\.[a-z]{2,}|扫码关注|公众号|加群|最新地址|免费看)", re.IGNORECASE)
+    ep_re = re.compile(r"(S\d{1,2}E\d{1,3}|E\d{1,3}|EP\d{1,3}|第\s*\d+\s*[集话期])", re.IGNORECASE)
+    episodic = {"电视剧", "动漫", "儿童"}
+    base = VIDEO_ROOT.resolve()
+    hits: list[str] = []
+    for root_dir, dirs, files in os.walk(target, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d != ".trash" and not d.startswith("."))
+        rel_dir = Path(root_dir).resolve().relative_to(base)
+        parts = rel_dir.parts
+        top_cat = parts[0] if parts else ""
+        for fname in sorted(files):
+            if fname.startswith("."):
+                continue
+            fp = Path(root_dir) / fname
+            rel_f = str((rel_dir / fname) if parts else Path(fname))
+            ext = fp.suffix.lower()
+            if ext in junk_exts or (ext == ".txt" and junk_re.search(fname)):
+                hits.append(f"[垃圾文件] {rel_f}")
+            elif ext in video_exts:
+                if len(parts) <= 1:
+                    hits.append(f"[缺少剧名目录] {rel_f}")
+                elif junk_re.search(fname):
+                    hits.append(f"[含广告词] {rel_f}")
+                elif top_cat in episodic and not ep_re.search(fname):
+                    hits.append(f"[缺少集号] {rel_f}")
+            if len(hits) >= 60:
+                break
+        if len(hits) >= 60:
+            break
+    print("\n".join(hits) if hits else "✅ 未发现明显影响海报墙刮削的命名问题或垃圾文件")
+
+
+def cmd_media_status() -> None:
+    import urllib.request
+
+    url = "http://127.0.0.1:8000/api/internal/media-summary"
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        d = data.get("data") or {}
+        qb = d.get("qb") or {}
+        xl = d.get("xunlei") or {}
+        qas = d.get("qas") or {}
+        print(f"=== 下载与追剧实时汇总（总下载速度：{d.get('total_download_speed_str', '0 B/s')}） ===")
+        print(f"\n[Quark-Auto-Save] 在线={qas.get('online')} | 启用任务={qas.get('enabled_tasks', 0)}/{qas.get('total_tasks', 0)}")
+        for t in (qas.get("tasks") or [])[:10]:
+            flag = "ON " if t.get("enabled") else "OFF"
+            print(f"  - [{flag}] {t.get('taskname')} -> {t.get('savepath')}")
+        print(f"\n[qBittorrent] 在线={qb.get('online')} | 活跃={qb.get('active_count', 0)} | 速度={qb.get('total_speed_str', '0 B/s')}")
+        for t in (qb.get("items") or [])[:6]:
+            print(f"  - {t.get('name')} | {t.get('state_label')} | {t.get('progress_pct')}% | {t.get('dlspeed_str')}")
+        print(f"\n[迅雷 NAS] 在线={xl.get('online')} | 登录={xl.get('logged_in')} | 活跃={xl.get('active_count', 0)} | 速度={xl.get('total_speed_str', '0 B/s')}")
+        for t in (xl.get("items") or [])[:6]:
+            print(f"  - {t.get('name')} | {t.get('phase_label', t.get('phase'))} | {t.get('progress_pct', t.get('progress'))}%")
+    except Exception as exc:
+        print(f"ERROR: 获取下载与追剧状态失败：{exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        print(
+            "Usage: nas-ops <status|ps|stats|logs|inspect|compose-list|compose-cat|"
+            "note-list|note-read|note-search|note-write|note-append|note-memo|note-daily|"
+            "video-list|video-du|video-find|video-trash|video-lint|media-status>"
+        )
+        sys.exit(2)
+    sub = sys.argv[1].strip().lower()
+    rest = sys.argv[2:]
+    handlers = {
+        "status": lambda: cmd_status(),
+        "ps": lambda: cmd_ps(),
+        "stats": lambda: cmd_stats(),
+        "logs": lambda: cmd_logs(rest),
+        "inspect": lambda: cmd_inspect(rest),
+        "compose-list": lambda: cmd_compose_list(),
+        "compose-cat": lambda: cmd_compose_cat(rest),
+        "note-list": lambda: cmd_note_list(rest),
+        "note-read": lambda: cmd_note_read(rest),
+        "note-search": lambda: cmd_note_search(rest),
+        "note-write": lambda: cmd_note_write(rest, append=False),
+        "note-append": lambda: cmd_note_write(rest, append=True),
+        "note-memo": lambda: cmd_note_memo(rest),
+        "note-daily": lambda: cmd_note_daily(rest),
+        "video-list": lambda: cmd_video_list(rest),
+        "video-du": lambda: cmd_video_du(rest),
+        "video-find": lambda: cmd_video_find(rest),
+        "video-trash": lambda: cmd_video_trash(),
+        "video-lint": lambda: cmd_video_lint(rest),
+        "media-status": lambda: cmd_media_status(),
+    }
+    fn = handlers.get(sub)
+    if not fn:
+        print(f"Unknown subcommand: {sub}", file=sys.stderr)
+        sys.exit(2)
+    fn()
+
+
+if __name__ == "__main__":
+    main()

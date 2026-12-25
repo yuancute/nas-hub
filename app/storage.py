@@ -64,6 +64,33 @@ class HubStorage:
                     message_id TEXT PRIMARY KEY,
                     created_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS agent_sessions (
+                    session_key TEXT PRIMARY KEY,
+                    engine TEXT NOT NULL,
+                    profile TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS kv_store (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at REAL NOT NULL,
+                    source TEXT NOT NULL,
+                    actor TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    target TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    summary TEXT NOT NULL DEFAULT '',
+                    duration_ms INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
                 """
             )
 
@@ -245,3 +272,167 @@ class HubStorage:
                 conn.execute("DELETE FROM card_sessions WHERE token = ?", (token,))
                 return None
             return json.loads(str(row["payload_json"]))
+
+    # ---------- Agent 会话与键值持久化 ----------
+
+    def get_agent_session(self, session_key: str) -> dict[str, str] | None:
+        if not session_key:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT engine, profile, session_id FROM agent_sessions WHERE session_key = ?",
+                (session_key,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "engine": str(row["engine"]),
+                "profile": str(row["profile"]),
+                "session_id": str(row["session_id"]),
+            }
+
+    def save_agent_session(
+        self,
+        session_key: str,
+        *,
+        engine: str,
+        profile: str,
+        session_id: str,
+    ) -> None:
+        if not session_key or not session_id:
+            return
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_sessions (session_key, engine, profile, session_id, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(session_key)
+                DO UPDATE SET engine = excluded.engine, profile = excluded.profile,
+                              session_id = excluded.session_id, updated_at = excluded.updated_at
+                """,
+                (session_key, engine, profile, session_id, now),
+            )
+
+    def clear_agent_session(self, session_key: str) -> bool:
+        if not session_key:
+            return False
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM agent_sessions WHERE session_key = ?",
+                (session_key,),
+            )
+            return cur.rowcount > 0
+
+    def get_kv(self, key: str, default: str = "") -> str:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM kv_store WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_kv(self, key: str, value: str) -> None:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO kv_store (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key)
+                DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+
+    def get_json_kv(self, key: str, default: Any = None) -> Any:
+        raw = self.get_kv(key, "")
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except Exception:
+            return default
+
+    def set_json_kv(self, key: str, data: Any) -> None:
+        self.set_kv(key, json.dumps(data, ensure_ascii=False))
+
+    # ---------- 运维与 AI 审计流水 ----------
+
+    def add_audit_log(
+        self,
+        *,
+        source: str,
+        action: str,
+        target: str = "",
+        status: str = "ok",
+        summary: str = "",
+        actor: str = "",
+        duration_ms: int = 0,
+        max_rows: int = 500,
+    ) -> int:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO audit_logs (created_at, source, actor, action, target, status, summary, duration_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now,
+                    (source or "system")[:40],
+                    (actor or "")[:80],
+                    (action or "")[:64],
+                    (target or "")[:160],
+                    (status or "ok")[:24],
+                    (summary or "")[:600],
+                    max(0, int(duration_ms or 0)),
+                ),
+            )
+            row_id = int(cur.lastrowid or 0)
+            conn.execute(
+                """
+                DELETE FROM audit_logs
+                WHERE id NOT IN (
+                    SELECT id FROM audit_logs ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (max(50, max_rows),),
+            )
+            return row_id
+
+    def list_audit_logs(self, limit: int = 80, source: str = "") -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit or 80), 300))
+        with self._lock, self._connect() as conn:
+            if source:
+                rows = conn.execute(
+                    """
+                    SELECT id, created_at, source, actor, action, target, status, summary, duration_ms
+                    FROM audit_logs
+                    WHERE source = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (source, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, created_at, source, actor, action, target, status, summary, duration_ms
+                    FROM audit_logs
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+            return [
+                {
+                    "id": int(r["id"]),
+                    "created_at": float(r["created_at"]),
+                    "source": str(r["source"]),
+                    "actor": str(r["actor"]),
+                    "action": str(r["action"]),
+                    "target": str(r["target"]),
+                    "status": str(r["status"]),
+                    "summary": str(r["summary"]),
+                    "duration_ms": int(r["duration_ms"]),
+                }
+                for r in rows
+            ]

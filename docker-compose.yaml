@@ -10,10 +10,25 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - DATA_DIR=/app/data
+      - AGENT_CLI_DIR=/app/cli
+      - AGENT_DOCKER_ROOT=/mnt/public/volume1/@home/UID_5000/docker
+      - AGENT_VIDEO_ROOT=/video
+      - AGENT_NOTE_ROOT=/note
+      - AGENT_BACKUP_ROOT=/backup/nas-hub
+      - AGENT_FILE_UID=5000
+      - AGENT_FILE_GID=800
       # 飞书长连接、豆瓣与内网服务全部直连，严禁全局劫持
       - NO_PROXY=localhost,127.0.0.1,quark-auto-save,pansou,openlist,qbittorrent,xunlei,open.feishu.cn,m.douban.com
     volumes:
       - ./data:/app/data
+      - ./cli:/app/cli
+      - /var/run/docker.sock:/var/run/docker.sock
+      # 与宿主机同路径挂载 docker 编排目录
+      - /mnt/public/volume1/@home/UID_5000/docker:/mnt/public/volume1/@home/UID_5000/docker
+      # 挂载影视库（只读扫描 + 回收站确认清理）、个人笔记（支持直接读写）与跨盘备份目录（Volume 2）
+      - /mnt/public/volume2/@home/UID_5000/video:/video
+      - /mnt/public/volume1/@home/UID_5000/note:/note
+      - /mnt/public/volume2/@home/UID_5000/fnbackup:/backup
     networks:
       - nas-hub-net
     healthcheck:

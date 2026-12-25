@@ -7,15 +7,19 @@ from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import FastAPI, HTTPException
 
 from app.config import Settings
 from app.core.feishu import FeishuGateway
 from app.core.llm import LLMClient
 from app.core.models import NotifyPayload
+from app.core.ops_monitor import OpsMonitor
 from app.core.router import HubRouter
+from app.plugins.agent.plugin import AgentPlugin
 from app.plugins.media.plugin import MediaPlugin
 from app.storage import HubStorage
+from app.web.routes import register_web_routes
 
 
 def _configure_logging(level: str) -> None:
@@ -44,6 +48,68 @@ def create_app(
 
     scheduler = AsyncIOScheduler(timezone=cfg.tz)
 
+    def _sync_ops_jobs(ops_cfg: dict[str, Any]) -> None:
+        if not start_background:
+            return
+        # 1. 容器与磁盘主动巡检
+        if ops_cfg.get("alerts_enabled"):
+            mins = max(1, min(int(ops_cfg.get("check_interval_minutes") or 2), 60))
+            scheduler.add_job(
+                ops_monitor.run_watchdog_tick,
+                trigger=IntervalTrigger(minutes=mins, timezone=cfg.tz),
+                id="ops_watchdog",
+                replace_existing=True,
+                coalesce=True,
+                max_instances=1,
+            )
+        elif scheduler.get_job("ops_watchdog"):
+            scheduler.remove_job("ops_watchdog")
+
+        # 2. 每日简报
+        if ops_cfg.get("daily_brief_enabled"):
+            h = max(0, min(int(ops_cfg.get("daily_brief_hour") or 8), 23))
+            m = max(0, min(int(ops_cfg.get("daily_brief_minute") or 30), 59))
+            scheduler.add_job(
+                ops_monitor.run_daily_brief,
+                trigger=CronTrigger(hour=h, minute=m, timezone=cfg.tz),
+                id="ops_daily_brief",
+                replace_existing=True,
+                coalesce=True,
+                max_instances=1,
+            )
+        elif scheduler.get_job("ops_daily_brief"):
+            scheduler.remove_job("ops_daily_brief")
+
+        # 3. 跨盘定时备份
+        if ops_cfg.get("backup_enabled"):
+            bh = max(0, min(int(ops_cfg.get("backup_hour") or 3), 23))
+            bm = max(0, min(int(ops_cfg.get("backup_minute") or 30), 59))
+            scheduler.add_job(
+                ops_monitor.run_backup_once,
+                trigger=CronTrigger(hour=bh, minute=bm, timezone=cfg.tz),
+                id="ops_backup_daily",
+                replace_existing=True,
+                coalesce=True,
+                max_instances=1,
+            )
+        elif scheduler.get_job("ops_backup_daily"):
+            scheduler.remove_job("ops_backup_daily")
+
+    ops_monitor = OpsMonitor(
+        settings=cfg,
+        storage=storage,
+        feishu=feishu,
+        media_plugin=media_plugin,
+        on_config_updated=_sync_ops_jobs,
+    )
+    agent_plugin = AgentPlugin(
+        settings=cfg,
+        storage=storage,
+        feishu=feishu,
+        ops_monitor=ops_monitor,
+    )
+    router.register_plugin(agent_plugin)
+
     async def _scheduled_trending_job() -> dict[str, Any]:
         targets = router.resolve_notify_targets(
             NotifyPayload(channel="media", title="scheduled_trending")
@@ -68,28 +134,36 @@ def create_app(
                         id="media_trending_daily",
                         replace_existing=True,
                     )
-                    scheduler.start()
                     logger.info("已启动影视上新定时推送任务: cron='%s' (%s)", cfg.media_trending_cron, cfg.tz)
                 except Exception as exc:
                     logger.error("解析 MEDIA_TRENDING_CRON 失败 (%s): %s", cfg.media_trending_cron, exc)
+            _sync_ops_jobs(ops_monitor.get_config())
+            scheduler.start()
+            logger.info("已启动 nas-hub 后台调度器（巡检 / 每日简报 / 跨盘备份 / 影视上新）")
         yield
         if scheduler.running:
             scheduler.shutdown(wait=False)
 
-    app = FastAPI(title="nas-hub", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="nas-hub", version="0.2.0", lifespan=lifespan)
     app.state.settings = cfg
     app.state.storage = storage
     app.state.feishu = feishu
     app.state.router = router
     app.state.media_plugin = media_plugin
+    app.state.agent_plugin = agent_plugin
+    app.state.ops_monitor = ops_monitor
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
+        active_prof = agent_plugin.profiles.get_active_profile()
         return {
             "status": "ok",
             "feishu_configured": feishu.is_configured,
             "feishu_ws_running": feishu.ws_running,
             "llm_enabled": llm.enabled,
+            "agent_enabled": cfg.agent_enabled,
+            "agent_binaries": agent_plugin.runner.check_binaries(),
+            "agent_active_profile": active_prof.name if active_prof else "",
             "plugins": [p.name for p in router.plugins],
             "routes_count": len(storage.list_routes()),
         }
@@ -134,6 +208,16 @@ def create_app(
                 for r in routes
             ],
         }
+
+    register_web_routes(
+        app,
+        settings=cfg,
+        storage=storage,
+        feishu=feishu,
+        agent_plugin=agent_plugin,
+        media_plugin=media_plugin,
+        ops_monitor=ops_monitor,
+    )
 
     return app
 
